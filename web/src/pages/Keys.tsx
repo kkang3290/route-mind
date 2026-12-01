@@ -1,0 +1,21 @@
+import { useState, type FormEvent } from 'react'
+import { api, dateTime, type DTO } from '../api/client'
+import { DataTable, ErrorNotice, Loading, Modal, PageHeader, Pagination, Panel, Status } from '../components'
+import { ConfirmButton } from '../Confirm'
+import { useAction, useList } from '../hooks'
+import { parsePermissions } from './Entities'
+export function Keys(){
+ const query=useList<DTO<'KeyInfo'>>('keys'),[creating,setCreating]=useState(false),[created,setCreated]=useState<DTO<'KeyCreated'>|null>(null),[copyError,setCopyError]=useState<Error|null>(null)
+ return <><PageHeader title="API 密钥" description="随机生成、摘要存储。密钥仅创建时展示一次；轮换不会重置项目、主体的预算。"><button className="primary" onClick={()=>setCreating(true)}>创建密钥</button></PageHeader><ErrorNotice error={query.error}/><Panel title="推理访问凭据">{query.isPending?<Loading/>:<DataTable rows={query.data?.data??[]} rowKey={r=>r.id} columns={[{label:'名称 / 前缀',cell:r=><><strong>{r.name}</strong><code className="sub">{r.prefix}…</code></>},{label:'主体',cell:r=><code>{r.principal_id}</code>},{label:'状态',cell:r=><Status value={r.enabled?'enabled':'disabled'}/>},{label:'有效期',cell:r=>r.expires_at?dateTime(r.expires_at):'未设置'},{label:'修订',cell:r=>`v${r.revision}`},{label:'操作',cell:r=><div className="row-actions">{r.enabled&&<><ConfirmButton label="轮换" title={`轮换 ${r.name}`} detail="生成一把新密钥，旧密钥默认继续有效，便于平滑迁移。迁移完成后，请单独撤销旧密钥。" onConfirm={async()=>{const replacement=await api.data<DTO<'KeyCreated'>>(`keys/${encodeURIComponent(r.id)}/rotation`,{method:'POST',body:{revision:r.revision,revoke_old:false}});setCreated(replacement)}}/><ConfirmButton label="撤销" title={`撤销 ${r.name}`} detail="撤销后，后续请求和新的上游派发会被拒绝。已经发出的调用不能撤回。此操作不会退回已发生的费用或未知用量预留。" danger onConfirm={async()=>{await api.request(`keys/${encodeURIComponent(r.id)}/revocation`,{method:'POST',body:{revision:r.revision}})}}/></>}</div>} ]}/>}<Pagination cursor={query.cursor} nextCursor={query.data?.next_cursor} pending={query.isFetching} next={query.next} first={query.first}/></Panel>
+ {creating&&<KeyForm onClose={()=>setCreating(false)} onCreated={value=>{setCreating(false);setCreated(value)}}/>}
+ {created&&<Modal title="密钥已生成 · 仅展示一次" onClose={()=>{setCreated(null);setCopyError(null)}}><p>请将密钥安全保存到您的服务端密钥管理系统。关闭后无法再次获取，不能在前端应用、URL 或日志中使用。</p><div className="secret"><code>{created.secret}</code></div><ErrorNotice error={copyError}/><div className="form-actions"><button onClick={()=>{void (async()=>{try{await navigator.clipboard.writeText(created.secret)}catch{setCopyError(new Error('复制失败，请手动安全保存。'))}})()}}>复制密钥</button><button className="primary" onClick={()=>{setCreated(null);setCopyError(null)}}>我已安全保存</button></div></Modal>}
+ </>
+}
+function KeyForm({onClose,onCreated}:{onClose:()=>void;onCreated:(value:DTO<'KeyCreated'>)=>void}){
+ const action=useAction()
+ async function submit(e:FormEvent<HTMLFormElement>){e.preventDefault();const f=new FormData(e.currentTarget);const input:DTO<'KeyInput'>={name:String(f.get('name')),principal_id:String(f.get('principal')),models:parsePermissions(String(f.get('models')??'')),providers:parsePermissions(String(f.get('providers')??'')),policy:{}}
+  if(f.get('expires'))input.expires_at=new Date(String(f.get('expires'))).toISOString()
+  const value=await action.run(()=>api.data<DTO<'KeyCreated'>>('keys',{method:'POST',body:input}));if(value)onCreated(value)
+ }
+ return <Modal title="创建推理密钥" onClose={()=>{if(!action.pending)onClose()}}><form onSubmit={e=>void submit(e)}><div className="form-grid"><label>名称<input name="name" required maxLength={200}/></label><label>主体 ID<input name="principal" required maxLength={128}/></label><label>允许模型<input name="models" placeholder="留空继承主体"/></label><label>允许 Provider<input name="providers" placeholder="留空继承主体"/></label><label className="full">有效期（本地时间，可选）<input name="expires" type="datetime-local" min={new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16)}/></label><span className="help full">列表以逗号分隔，留空继承，单独输入 - 表示全部拒绝。有效期不能超过 366 天。</span></div><ErrorNotice error={action.error}/><div className="form-actions"><button type="button" disabled={action.pending} onClick={onClose}>取消</button><button type="submit" className="primary" disabled={action.pending}>{action.pending?'正在生成…':'生成密钥'}</button></div></form></Modal>
+}

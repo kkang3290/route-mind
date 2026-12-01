@@ -1,4 +1,4 @@
-name: Go, PostgreSQL and Redis
+name: Gateway, React console, PostgreSQL and Redis
 on:
   push:
   pull_request:
@@ -32,17 +32,30 @@ jobs:
         with: {fetch-depth: 0}
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with: {go-version: '1.26.11', cache: true}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: '24.14.1', cache: npm, cache-dependency-path: web/package-lock.json}
+      - name: Pin npm and install without dependency lifecycle scripts
+        run: |
+          npm install --global npm@11.11.0 --ignore-scripts
+          make frontend-install
       - run: go mod verify
       - name: Formatting
-        run: test -z "$(gofmt -l .)"
-      - run: make test race vet build
+        run: test -z "$(gofmt -l cmd internal pkg migrations)"
+      - run: make test race vet frontend-check contracts-check build
+      - name: Native dependency advisory and provenance checks
+        working-directory: web
+        run: |
+          npm audit --audit-level=high
+          npm audit signatures
       - run: make integration-all
       - name: Real binary, curl, and process-restart smoke (local mock only)
-        run: |
-          MIGRATION_DATABASE_URL="$TEST_DATABASE_URL" go run ./cmd/migrate up
-          python3 -I scripts/smoke.py
+        run: make smoke
       - name: Two gateway processes, shared quotas and Redis outage (local mock only)
         run: make coordination-smoke
+      - name: Install pinned Chromium and drive the actual managed console
+        run: |
+          npm --prefix web exec playwright -- install --with-deps chromium
+          make browser
       - name: Verify migration contents and immutable history
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -59,3 +72,4 @@ jobs:
         run: |
           docker build --target runtime -t route-mind:ci .
           docker build --target migration -t route-mind-migrate:ci .
+          python3 -I scripts/smoke_image.py

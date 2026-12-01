@@ -162,6 +162,53 @@ func Status(ctx context.Context, pool *pgxpool.Pool, schema string) (State, erro
 	return s, nil
 }
 
+// CheckManagedSchema verifies the additive product contract without changing the
+// legacy RunStore/library contract checked by CheckSchema.
+func CheckManagedSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	if e := CheckSchema(ctx, pool, schema); e != nil {
+		return e
+	}
+	s, e := Status(ctx, pool, schema)
+	if e != nil {
+		return e
+	}
+	if s.Version < 20261201000100 {
+		return fmt.Errorf("managed schema is outdated; run migrations and reviewed DML grants")
+	}
+	contracts := map[string]map[string]string{
+		"gateway_tenants":        {"id": "text", "policy": "jsonb", "revision": "bigint"},
+		"gateway_projects":       {"tenant_id": "text", "policy": "jsonb"},
+		"gateway_principals":     {"project_id": "text", "allow_agent": "boolean"},
+		"gateway_keys":           {"digest": "text", "principal_id": "text", "expires_at": "timestamp with time zone"},
+		"gateway_revisions":      {"document": "jsonb", "state": "text", "version": "bigint"},
+		"gateway_state":          {"desired_revision": "bigint", "resource_epoch": "text"},
+		"gateway_instances":      {"applied_revision": "bigint", "heartbeat_at": "timestamp with time zone"},
+		"gateway_requests":       {"id": "text", "deadline_at": "timestamp with time zone"},
+		"gateway_attempts":       {"request_id": "text", "spec": "jsonb", "state": "text", "version": "bigint"},
+		"gateway_accounts":       {"used": "bigint", "reserved": "bigint"},
+		"gateway_reservations":   {"amount": "bigint", "state": "text"},
+		"gateway_ledger":         {"event_key": "text", "data": "jsonb"},
+		"gateway_sessions":       {"digest": "text", "csrf_digest": "text", "credential_epoch": "text"},
+		"gateway_login_attempts": {"window_start": "timestamp with time zone", "attempts": "integer"},
+		"gateway_audit":          {"actor": "text", "data": "jsonb"},
+		"gateway_usage_daily":    {"cost_micros": "bigint", "unknown_count": "bigint"},
+	}
+	for table, columns := range contracts {
+		for name, kind := range columns {
+			var actual string
+			if e = pool.QueryRow(ctx, "SELECT data_type FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 AND column_name=$3", schema, table, name).Scan(&actual); e != nil || actual != kind {
+				return fmt.Errorf("managed schema contract is incompatible: %s.%s", table, name)
+			}
+		}
+		var allowed bool
+		qualified := pgx.Identifier{schema, table}.Sanitize()
+		if e = pool.QueryRow(ctx, "SELECT has_table_privilege(current_user,$1,'SELECT') AND has_table_privilege(current_user,$1,'INSERT') AND has_table_privilege(current_user,$1,'UPDATE') AND has_table_privilege(current_user,$1,'DELETE')", qualified).Scan(&allowed); e != nil || !allowed {
+			return fmt.Errorf("managed DML grants are missing for %s", table)
+		}
+	}
+	return nil
+}
+
 // CheckSchema never constructs a migration driver, creates metadata, or executes DDL.
 func CheckSchema(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	s, e := Status(ctx, pool, schema)

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Drive real binaries, sockets, curl, PostgreSQL, and a process restart.
-Requires TEST_DATABASE_URL selecting an isolated *_test database with migrations
-and grants applied. Never uses DATABASE_URL or any real provider configuration.
-Run: python3 -I scripts/smoke.py
+The Go integration fixture owns and migrates a fresh schema in TEST_DATABASE_URL.
+Never uses DATABASE_URL or any real provider configuration.
+Run: make smoke
 """
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -24,7 +25,9 @@ def main():
     for port in (8000, 18081):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", port))  # Refuse to touch an existing listener.
-    subprocess.run(["make", "build"], cwd=ROOT, check=True)
+    schema = os.environ.get("RM_SMOKE_SCHEMA", "")
+    if not re.fullmatch(r"rm_test_[a-f0-9]{32}", schema):
+        raise SystemExit("run make smoke: an owned Go test schema is required")
     key = "smoke-" + uuid.uuid4().hex
     # A fresh invocation must not replay runs retained by an earlier smoke.
     # Keep this namespace stable across this invocation's gateway restart.
@@ -38,7 +41,8 @@ def main():
         # Dedicated bulk-verification admission settings, not production defaults.
         config_path = Path(tmp) / "config.yaml"
         sample = (ROOT / "configs/config.yaml").read_text()
-        config_path.write_text(sample.replace("rate_per_minute: 60", "rate_per_minute: 100000").replace("burst: 10", "burst: 100"))
+        config_path.write_text(sample.replace("schema: public", "schema: " + schema).replace("rate_per_minute: 60", "rate_per_minute: 100000").replace("burst: 10", "burst: 100"))
+        subprocess.run([str(ROOT / "bin/route-mind"), "bootstrap", "-conf", str(config_path)], cwd=ROOT, env=env, check=True)
         logs = []
         def launch(command):
             log = open(Path(tmp) / (str(len(logs)) + ".log"), "wb")

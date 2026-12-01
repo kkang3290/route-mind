@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/kkang3290/route-mind/internal/reliability"
@@ -40,6 +39,7 @@ type Principal struct {
 	ServerTools []string `yaml:"server_tools"`
 }
 type Provider struct {
+	Resource  string `yaml:"resource"`
 	ID        string `yaml:"id"`
 	Format    string `yaml:"format"`
 	BaseURL   string `yaml:"base_url"`
@@ -68,7 +68,25 @@ type Gateway struct {
 	CircuitCooldownSeconds int `yaml:"circuit_cooldown_seconds"`
 }
 
+type App struct {
+	Mode string `yaml:"mode"`
+}
+type Admin struct {
+	Enabled            bool   `yaml:"enabled"`
+	Origin             string `yaml:"origin"`
+	KeyEnv             string `yaml:"key_env"`
+	AllowInsecureLocal bool   `yaml:"allow_insecure_local"`
+	SessionSeconds     int    `yaml:"session_seconds"`
+	IdleSeconds        int    `yaml:"idle_seconds"`
+}
+type Retention struct {
+	DetailDays int `yaml:"detail_days"`
+	AuditDays  int `yaml:"audit_days"`
+}
 type Config struct {
+	Retention    Retention            `yaml:"retention"`
+	App          App                  `yaml:"app"`
+	Admin        Admin                `yaml:"admin"`
 	Coordination reliability.Settings `yaml:"coordination"`
 	Gateway      Gateway              `yaml:"gateway"`
 	Server       Server               `yaml:"server"`
@@ -79,6 +97,7 @@ type Config struct {
 	Database     Database             `yaml:"database"`
 }
 type Runtime struct {
+	AdminSecret  string `json:"-" yaml:"-"`
 	Config       Config
 	Catalog      *llm.Catalog
 	Keys         map[string]string `json:"-" yaml:"-"`
@@ -106,6 +125,15 @@ func secret(env func(string) string, name string) (string, error) {
 	return v, nil
 }
 func Load(path string, env func(string) string) (*Runtime, error) {
+	return loadConfiguration(path, env, true)
+}
+
+// LoadServing omits retired bootstrap inference secrets in managed full mode.
+// Static gateway mode still requires its configured inference keys.
+func LoadServing(path string, env func(string) string) (*Runtime, error) {
+	return loadConfiguration(path, env, false)
+}
+func loadConfiguration(path string, env func(string) string, importing bool) (*Runtime, error) {
 	f, e := os.Open(path)
 	if e != nil {
 		return nil, fmt.Errorf("open configuration: %w", e)
@@ -127,6 +155,17 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 	}
 	if env == nil {
 		env = os.Getenv
+	}
+	if c.App.Mode == "" {
+		c.App.Mode = "full"
+	}
+	if c.App.Mode != "full" && c.App.Mode != "gateway" {
+		return nil, fmt.Errorf("app.mode must be full or gateway")
+	}
+	defaultInt(&c.Retention.DetailDays, 30)
+	defaultInt(&c.Retention.AuditDays, 90)
+	if c.Retention.DetailDays < 1 || c.Retention.DetailDays > 3650 || c.Retention.AuditDays < 1 || c.Retention.AuditDays > 3650 {
+		return nil, fmt.Errorf("metadata retention must be between 1 and 3650 days")
 	}
 	s := &c.Server
 	if s.Address == "" {
@@ -176,11 +215,22 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 		}
 	}
 	providerIDs := map[string]bool{}
-	for _, p := range c.Providers {
+	providerFormats := map[string]string{}
+	providerResources := map[string]string{}
+	for i := range c.Providers {
+		p := &c.Providers[i]
+		if p.Resource == "" {
+			p.Resource = p.ID
+		}
+		if !identifier.MatchString(p.Resource) {
+			return nil, fmt.Errorf("invalid provider quota resource")
+		}
 		if !identifier.MatchString(p.ID) || providerIDs[p.ID] || (p.Format != "openai" && p.Format != "anthropic") {
 			return nil, fmt.Errorf("invalid or duplicate provider")
 		}
 		providerIDs[p.ID] = true
+		providerFormats[p.ID] = p.Format
+		providerResources[p.ID] = p.Resource
 		if p.BaseURL != "" {
 			u, e := url.Parse(p.BaseURL)
 			if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
@@ -199,9 +249,46 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 		}
 		r.ProviderKeys[p.ID] = key
 	}
-	for _, m := range c.Models {
-		if !providerIDs[m.Provider] {
-			return nil, fmt.Errorf("model references an unknown provider")
+	c.Models = catalog.Models()
+	for i := range c.Models {
+		m := &c.Models[i]
+		for j := range m.Deployments {
+			deployment := &m.Deployments[j]
+			if deployment.Resource == deployment.Provider {
+				deployment.Resource = providerResources[deployment.Provider]
+			}
+			if deployment.Resource != providerResources[deployment.Provider] {
+				return nil, fmt.Errorf("deployment must use its registered provider quota resource")
+			}
+			if !providerIDs[deployment.Provider] {
+				return nil, fmt.Errorf("deployment references an unknown provider")
+			}
+			format := providerFormats[deployment.Provider]
+			if m.Kind == "embedding" && format != "openai" {
+				return nil, fmt.Errorf("embedding deployments require an OpenAI connection")
+			}
+			if (deployment.JSONMode || deployment.JSONSchema) && (m.Kind != "chat" || format != "openai" || deployment.StructuredProfile != llm.StructuredProfileOpenAI) {
+				return nil, fmt.Errorf("structured output requires a verified OpenAI chat profile")
+			}
+		}
+	}
+	catalog, e = llm.NewCatalog(c.Models)
+	if e != nil {
+		return nil, e
+	}
+	r.Catalog = catalog
+	if c.App.Mode == "gateway" {
+		c.Agent.Models = nil
+		c.Agent.Providers = nil
+		for _, m := range catalog.Models() {
+			c.Agent.Models = append(c.Agent.Models, m.ID)
+		}
+		for _, p := range c.Providers {
+			c.Agent.Providers = append(c.Agent.Providers, p.ID)
+		}
+		c.Agent.DecisionModel = catalog.Models()[0].ID
+		for i := range c.Principals {
+			c.Principals[i].AllowAgent = false
 		}
 	}
 	c.Agent.Limits = agent.NormalizeLimits(c.Agent.Limits)
@@ -209,24 +296,26 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 		return nil, fmt.Errorf("invalid agent limits")
 	}
 	decision, ok := catalog.Get(c.Agent.DecisionModel)
-	if !ok || c.Agent.DecisionModel == "auto" || decision.MaxOutputTokens < c.Agent.Limits.DecisionTokens {
-		return nil, fmt.Errorf("a concrete, capable decision model is required")
-	}
-	if len(c.Agent.Models) == 0 || len(c.Agent.Providers) == 0 {
-		return nil, fmt.Errorf("agent model and provider allowlists are required")
-	}
-	for _, p := range c.Agent.Providers {
-		if !providerIDs[p] {
-			return nil, fmt.Errorf("unknown agent provider")
+	if c.App.Mode != "gateway" {
+		if !ok || decision.Kind != "chat" || c.Agent.DecisionModel == "auto" || decision.MaxOutputTokens < c.Agent.Limits.DecisionTokens {
+			return nil, fmt.Errorf("a concrete, capable decision model is required")
 		}
-	}
-	if !slices.Contains(c.Agent.Providers, decision.Provider) {
-		return nil, fmt.Errorf("decision provider is outside the agent data-flow allowlist")
-	}
-	for _, id := range c.Agent.Models {
-		m, ok := catalog.Get(id)
-		if !ok || !slices.Contains(c.Agent.Providers, m.Provider) {
-			return nil, fmt.Errorf("invalid agent execution candidate")
+		if len(c.Agent.Models) == 0 || len(c.Agent.Providers) == 0 {
+			return nil, fmt.Errorf("agent model and provider allowlists are required")
+		}
+		for _, p := range c.Agent.Providers {
+			if !providerIDs[p] {
+				return nil, fmt.Errorf("unknown agent provider")
+			}
+		}
+		if !decision.Permits(c.Agent.Providers) {
+			return nil, fmt.Errorf("decision provider is outside the agent data-flow allowlist")
+		}
+		for _, id := range c.Agent.Models {
+			m, ok := catalog.Get(id)
+			if !ok || m.Kind != "chat" || !m.Permits(c.Agent.Providers) {
+				return nil, fmt.Errorf("invalid agent execution candidate")
+			}
 		}
 	}
 	registry, e := tools.Registry()
@@ -235,7 +324,7 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 	}
 	ids := map[string]bool{}
 	keys := map[string]bool{}
-	if len(c.Principals) == 0 && !s.AllowInsecureLocal {
+	if len(c.Principals) == 0 && !s.AllowInsecureLocal && (importing || c.App.Mode == "gateway") {
 		return nil, fmt.Errorf("at least one authenticated principal is required")
 	}
 	if len(c.Principals) > 128 {
@@ -247,15 +336,17 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 			return nil, fmt.Errorf("invalid or duplicate principal")
 		}
 		ids[p.ID] = true
-		key, e := secret(env, p.KeyEnv)
-		if e != nil {
-			return nil, e
+		if importing || c.App.Mode == "gateway" {
+			key, e := secret(env, p.KeyEnv)
+			if e != nil {
+				return nil, e
+			}
+			if keys[key] {
+				return nil, fmt.Errorf("API keys must map to exactly one principal")
+			}
+			keys[key] = true
+			r.Keys[p.ID] = key
 		}
-		if keys[key] {
-			return nil, fmt.Errorf("API keys must map to exactly one principal")
-		}
-		keys[key] = true
-		r.Keys[p.ID] = key
 		if len(p.Models) == 0 {
 			p.Models = append([]string(nil), c.Agent.Models...)
 		}
@@ -264,7 +355,7 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 		}
 		for _, id := range p.Models {
 			m, ok := catalog.Get(id)
-			if !ok || !slices.Contains(p.Providers, m.Provider) {
+			if !ok || !m.Permits(p.Providers) {
 				return nil, fmt.Errorf("principal references an unavailable model")
 			}
 		}
@@ -273,7 +364,7 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 				return nil, fmt.Errorf("principal references an unknown provider")
 			}
 		}
-		if p.AllowAgent && !slices.Contains(p.Providers, decision.Provider) {
+		if p.AllowAgent && !decision.Permits(p.Providers) {
 			return nil, fmt.Errorf("principal cannot send agent context to the decision provider")
 		}
 		for _, name := range p.ServerTools {
@@ -281,6 +372,48 @@ func Load(path string, env func(string) string) (*Runtime, error) {
 				return nil, fmt.Errorf("unknown built-in server tool")
 			}
 		}
+	}
+	if c.Admin.Enabled {
+		if c.App.Mode != "full" {
+			return nil, fmt.Errorf("administration requires full mode")
+		}
+		a := &c.Admin
+		u, err := url.Parse(a.Origin)
+		if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.String() != a.Origin {
+			return nil, fmt.Errorf("admin origin must be an exact canonical origin without a path")
+		}
+		if u.Scheme != "https" {
+			ip := net.ParseIP(u.Hostname())
+			if u.Scheme != "http" || !a.AllowInsecureLocal || ip == nil || !ip.IsLoopback() || env("APP_ENV") == "production" {
+				return nil, fmt.Errorf("administration requires HTTPS except explicit literal-loopback development")
+			}
+		}
+		r.AdminSecret, e = secret(env, a.KeyEnv)
+		if e != nil {
+			return nil, e
+		}
+		if len(r.AdminSecret) < 32 {
+			return nil, fmt.Errorf("admin credential must contain at least 32 random bytes of text")
+		}
+		for _, v := range r.Keys {
+			if v == r.AdminSecret {
+				return nil, fmt.Errorf("admin credential must be independent of inference keys")
+			}
+		}
+		for _, v := range r.ProviderKeys {
+			if v == r.AdminSecret {
+				return nil, fmt.Errorf("admin credential must be independent of provider keys")
+			}
+		}
+		defaultInt(&a.SessionSeconds, 28800)
+		defaultInt(&a.IdleSeconds, 1800)
+		if a.SessionSeconds < 300 || a.SessionSeconds > 86400 || a.IdleSeconds < 60 || a.IdleSeconds > a.SessionSeconds {
+			return nil, fmt.Errorf("invalid admin session lifetime")
+		}
+	}
+	if c.App.Mode == "gateway" {
+		r.Config = c
+		return r, nil
 	}
 	d := &c.Database
 	if d.URLEnv == "" {

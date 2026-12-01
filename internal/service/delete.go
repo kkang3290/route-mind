@@ -10,7 +10,7 @@ import (
 )
 
 func (h *Handler) deleteRun(w http.ResponseWriter, r *http.Request, owner, id string) {
-	deleter, ok := h.app.Store.(interface {
+	deleter, ok := h.application(r).Store.(interface {
 		Delete(context.Context, string, string, int64) error
 	})
 	if !ok {

@@ -7,6 +7,7 @@ import (
 	"time"
 )
 
+type AdminOptions = service.AdminOptions
 type Options = service.Options
 type Credential = service.Credential
 type Dependencies = service.Dependencies

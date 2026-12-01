@@ -11,13 +11,14 @@ import (
 )
 
 type Application struct {
-	Catalog *llm.Catalog
-	Gateway *llm.Gateway
-	Engine  *agent.Engine
-	Tools   *agent.ToolRegistry
-	Store   agent.RunStore
-	Policy  config.Agent
-	Ready   func(context.Context) error
+	GatewayOnly bool
+	Catalog     *llm.Catalog
+	Gateway     *llm.Gateway
+	Engine      *agent.Engine
+	Tools       *agent.ToolRegistry
+	Store       agent.RunStore
+	Policy      config.Agent
+	Ready       func(context.Context) error
 }
 
 func restricted(base, requested []string) ([]string, error) {
@@ -62,6 +63,9 @@ func (a *Application) Routing(p config.Principal, models, providers []string) ([
 	return ms, ps, nil
 }
 func (a *Application) NewRun(p config.Principal, input llm.Request, tools []agent.ToolSpec, models, providers []string, limits agent.Limits, compat bool) (*agent.Run, error) {
+	if a.GatewayOnly {
+		return nil, llm.Failure("not_enabled", "agent execution is not enabled in static gateway mode", 501)
+	}
 	if !p.AllowAgent {
 		return nil, llm.Failure("permission_denied", "agent execution is not permitted", 403)
 	}
@@ -79,6 +83,7 @@ func (a *Application) NewRun(p config.Principal, input llm.Request, tools []agen
 	return r, nil
 }
 func (a *Application) Execute(ctx context.Context, p config.Principal, r llm.Request, sink llm.Sink) (llm.Response, error) {
+	ctx = llm.RestrictCall(ctx, p.Models, p.Providers)
 	if r.Model == "auto" {
 		run, e := a.NewRun(p, r, nil, nil, nil, a.Policy.Limits, true)
 		if e != nil {
@@ -98,7 +103,7 @@ func (a *Application) Execute(ctx context.Context, p config.Principal, r llm.Req
 	if !ok {
 		return llm.Response{}, llm.Failure("model_not_found", "model is not registered", 404)
 	}
-	if !slices.Contains(p.Models, r.Model) || !slices.Contains(p.Providers, m.Provider) {
+	if !slices.Contains(p.Models, r.Model) || !m.Permits(p.Providers) {
 		return llm.Response{}, llm.Failure("permission_denied", "model is not permitted", 403)
 	}
 	if sink != nil {

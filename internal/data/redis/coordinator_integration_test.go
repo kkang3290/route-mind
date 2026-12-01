@@ -47,6 +47,51 @@ func requireCode(t *testing.T, err error, code string) {
 	}
 }
 
+func TestRedisV2DeploymentCircuitDoesNotPoisonAnotherTarget(t *testing.T) {
+	a, _, _, _ := fixture(t, nil)
+	controller := a.Upstream().(llm.DeploymentController)
+	d := llm.Deployment{ID: "d1", Provider: "p", Upstream: "one", Resource: "p"}
+	first, e := controller.AcquireDeployment(context.Background(), d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	complete(t, first, llm.OutcomeFailure)
+	d.ID = "d2"
+	d.Upstream = "two"
+	second, e := controller.AcquireDeployment(context.Background(), d)
+	if e != nil {
+		t.Fatalf("independent deployment poisoned: %v", e)
+	}
+	complete(t, second, llm.OutcomeSuccess)
+	d.Resource = "invented"
+	_, e = controller.AcquireDeployment(context.Background(), d)
+	requireCode(t, e, "invalid_request")
+}
+
+func TestRedisV2SharesRegisteredPoolAcrossConnections(t *testing.T) {
+	a, b, _, _ := fixture(t, func(p *Policy) { p.ProviderLimit = 1; p.Resources = map[string]string{"p": "shared", "q": "shared"} })
+	permit, e := a.Upstream().Acquire(context.Background(), "p")
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = b.Upstream().Acquire(context.Background(), "q")
+	requireCode(t, e, "overloaded")
+	complete(t, permit, llm.OutcomeNeutral)
+	next, e := b.Upstream().Acquire(context.Background(), "q")
+	if e != nil {
+		t.Fatal(e)
+	}
+	complete(t, next, llm.OutcomeNeutral)
+}
+func TestRedisV2RefusesAnExistingV1Policy(t *testing.T) {
+	raw, admin, s := testutil.Redis(t)
+	if e := admin.Set(context.Background(), "route-mind:{"+s.Namespace+"}:policy", "legacy-v1-digest", 0).Err(); e != nil {
+		t.Fatal(e)
+	}
+	_, e := New(context.Background(), raw, s, Policy{RequestLimit: 2, PrincipalLimit: 1, RatePerMinute: 60, Burst: 2, UpstreamLimit: 2, ProviderLimit: 1, CircuitCooldown: time.Second, Providers: []ProviderIdentity{{"p", "openai", "https://p.example/v1"}}})
+	requireCode(t, e, "coordination_policy_mismatch")
+}
+
 func TestRedisPoolWaitIsBounded(t *testing.T) {
 	a, _, _, s := fixture(t, nil)
 	s.MaxConnections = 1
@@ -134,7 +179,7 @@ func TestRedisExpiredHalfOpenProbeCanBeReplaced(t *testing.T) {
 	complete(t, p, llm.OutcomeFailure)
 	time.Sleep(120 * time.Millisecond)
 	id := uniqueID()
-	keys := a.keys("upstream", "p", id)
+	keys := a.keys("upstream", "p", id, "")
 	err = a.execute(context.Background(), keys, "acquire", "upstream", id, llm.AttemptOutcome{Kind: llm.OutcomeNeutral})
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +228,7 @@ func TestRedisNeutralProbeDoesNotDeclareRecovery(t *testing.T) {
 func TestRedisExpiredRenewAndReleaseCannotAffectNewPermit(t *testing.T) {
 	a, b, admin, _ := fixture(t, func(p *Policy) { p.UpstreamLimit = 1; p.ProviderLimit = 1 })
 	id := uniqueID()
-	keys := a.keys("upstream", "p", id)
+	keys := a.keys("upstream", "p", id, "")
 	// Deliberately omit a maintainer to model an owner that crashed.
 	err := a.execute(context.Background(), keys, "acquire", "upstream", id, llm.AttemptOutcome{Kind: llm.OutcomeNeutral})
 	if err != nil {

@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// AttemptObserver is called for every real upstream attempt, including retries.
-// Returning an error stops the call; it must not perform additional model calls.
+// AttemptObserver is called for every upstream attempt. A successful Before is
+// paired with exactly one After; a failed Before is never paired with After.
 type AttemptObserver interface {
 	Before(context.Context, Request) error
 	After(context.Context, Request, Response, error) error
@@ -41,6 +42,11 @@ func WithObserver(c context.Context, o AttemptObserver) context.Context {
 }
 
 type GatewayOptions struct {
+	Trace func(context.Context, AttemptTrace)
+	// ProviderResources is the operator-owned connection-to-quota-pool registry.
+	// Omitted connections have their own pool. Catalog views cannot rebind it.
+	ProviderResources  map[string]string
+	Lifecycle          AttemptLifecycle
 	Controller         AttemptController
 	MaxConcurrent      int
 	ProviderConcurrent int
@@ -67,7 +73,13 @@ type circuit struct {
 	until    time.Time
 }
 type Gateway struct {
-	Catalog       *Catalog
+	Catalog *Catalog
+	*gatewayRuntime
+}
+
+// gatewayRuntime is shared by immutable catalog views. Publishing configuration
+// cannot multiply local capacity, reset circuits or lose accumulated metrics.
+type gatewayRuntime struct {
 	providers     map[string]Provider
 	options       GatewayOptions
 	slots         chan struct{}
@@ -75,6 +87,7 @@ type Gateway struct {
 	mu            sync.Mutex
 	circuits      map[string]circuit
 	Metrics       Metrics
+	telemetry     map[metricLabels]attemptTelemetry
 }
 
 func NewGateway(c *Catalog, p map[string]Provider, o GatewayOptions) (*Gateway, error) {
@@ -96,20 +109,47 @@ func NewGateway(c *Catalog, p map[string]Provider, o GatewayOptions) (*Gateway, 
 	if o.CircuitCooldown <= 0 {
 		o.CircuitCooldown = 15 * time.Second
 	}
-	g := &Gateway{Catalog: c, providers: map[string]Provider{}, options: o, slots: make(chan struct{}, o.MaxConcurrent), providerSlots: map[string]chan struct{}{}, circuits: map[string]circuit{}}
+	resources := map[string]string{}
+	for id := range p {
+		resource := o.ProviderResources[id]
+		if resource == "" {
+			resource = id
+		}
+		resources[id] = resource
+	}
+	for id := range o.ProviderResources {
+		if p[id] == nil {
+			return nil, Invalid("resource registry references an unknown provider")
+		}
+	}
+	o.ProviderResources = resources
+	g := &Gateway{Catalog: c, gatewayRuntime: &gatewayRuntime{providers: map[string]Provider{}, options: o, slots: make(chan struct{}, o.MaxConcurrent), providerSlots: map[string]chan struct{}{}, circuits: map[string]circuit{}}}
 	for k, v := range p {
 		if v == nil {
 			return nil, Invalid("nil provider")
 		}
 		g.providers[k] = v
-		g.providerSlots[k] = make(chan struct{}, o.ProviderConcurrent)
-	}
-	for _, m := range c.Models() {
-		if g.providers[m.Provider] == nil {
-			return nil, Invalid("model references an unknown provider")
+		resource := resources[k]
+		if g.providerSlots[resource] == nil {
+			g.providerSlots[resource] = make(chan struct{}, o.ProviderConcurrent)
 		}
 	}
-	return g, nil
+	return g.View(c)
+}
+
+// View pins an immutable catalog while retaining the same transports and control state.
+func (g *Gateway) View(c *Catalog) (*Gateway, error) {
+	if c == nil {
+		return nil, Invalid("model catalog is required")
+	}
+	for _, m := range c.Models() {
+		for _, d := range m.Deployments {
+			if g.providers[d.Provider] == nil || d.Resource != g.options.ProviderResources[d.Provider] {
+				return nil, Invalid("deployment references an unknown provider or unregistered quota resource")
+			}
+		}
+	}
+	return &Gateway{Catalog: c, gatewayRuntime: g.gatewayRuntime}, nil
 }
 func (g *Gateway) Generate(c context.Context, r Request) (Response, error) {
 	return g.invoke(c, r, nil)
@@ -121,6 +161,9 @@ func (g *Gateway) Stream(c context.Context, r Request, s Sink) (Response, error)
 	return g.invoke(c, r, s)
 }
 func (g *Gateway) invoke(ctx context.Context, r Request, sink Sink) (Response, error) {
+	if sink != nil && r.ResponseFormat.structured() {
+		return Response{}, Invalid("structured output is supported only without streaming")
+	}
 	m, e := g.Catalog.Resolve(r, sink != nil)
 	if e != nil {
 		return Response{}, e
@@ -128,176 +171,76 @@ func (g *Gateway) invoke(ctx context.Context, r Request, sink Sink) (Response, e
 	if r.ToolChoice.Mode == "none" {
 		r.Tools = nil
 	}
-	var last error
-	for attempt := 0; attempt <= g.options.Retries; attempt++ {
-		if ctx.Err() != nil {
-			return Response{}, context.Cause(ctx)
+	md := Metadata(ctx)
+	if md.Restricted && !slices.Contains(md.AllowedModels, r.Model) && !(r.Purpose == "decision" && md.DecisionModel == r.Model) {
+		return Response{}, &Error{Control: true, Code: "permission_denied", Message: "model is not permitted", Status: 403}
+	}
+	candidates := []Deployment{}
+	inputBytes := r.InputBytes()
+	ordinal := invocationNumber(ctx)
+	aliases := g.Catalog.fallbackModels(m.ID)
+	if r.Purpose == "decision" {
+		aliases = aliases[:1]
+	}
+	for _, target := range aliases {
+		if target.ID != m.ID && md.Restricted && !slices.Contains(md.AllowedModels, target.ID) {
+			continue
 		}
-		if g.options.Controller == nil && g.open(m.Provider) {
-			return Response{}, &Error{Control: true, Code: "circuit_open", Message: "upstream circuit is open", Status: 503}
+		probe := r
+		probe.Model = target.ID
+		if _, err := g.Catalog.Resolve(probe, sink != nil); err != nil {
+			continue
 		}
-		release, e := g.acquire(m.Provider)
-		if e != nil {
-			return Response{}, e
-		}
-		defer release() // Idempotent; also protects custom Provider panics.
-		var permit Permit
-		callCtx := ctx
-		if g.options.Controller != nil {
-			permit, e = g.options.Controller.Acquire(ctx, m.Provider)
-			if e != nil {
-				release()
-				return Response{}, e
+		eligible := []Deployment{}
+		for _, d := range target.Deployments {
+			if md.Restricted && !slices.Contains(md.AllowedProviders, d.Provider) || !d.supports(r, sink != nil, inputBytes) {
+				continue
 			}
-			callCtx = permit.Context()
+			eligible = append(eligible, d)
 		}
-		outcome := AttemptOutcome{Kind: OutcomeNeutral}
-		finish := sync.OnceValue(func() error {
-			if permit != nil {
-				return permit.Complete(outcome)
-			}
-			return nil
-		})
-		defer finish()
-		check := func() error {
-			if err := ContextError(callCtx); err != nil {
-				return err
-			}
-			if permit != nil {
-				return permit.Check()
-			}
-			return nil
-		}
-		observer, _ := ctx.Value(observerKey{}).(AttemptObserver)
-		if observer != nil {
-			if e = observer.Before(callCtx, r); e != nil {
-				// A checkpoint may return ctx.Err rather than the permit's cause.
-				// Keep storage/CAS failures authoritative, but never turn lease
-				// loss into an ordinary cancellation eligible for Agent fallback.
-				if code := AsError(e).Code; code != "storage_unavailable" && code != "conflict" {
-					if cause := ContextError(callCtx); cause != nil {
-						e = cause
-					}
-				}
-				_ = finish()
-				release()
-				return Response{}, e
-			}
-		}
-		if e = check(); e != nil {
-			_ = finish()
-			if observer != nil {
-				if oe := observer.After(ctx, r, Response{}, e); oe != nil {
-					e = oe
-				}
-			}
-			release()
-			return Response{}, e
-		}
-		g.Metrics.Attempts.Add(1)
-		switch r.Purpose {
-		case "decision":
-			g.Metrics.DecisionCalls.Add(1)
-		case "work":
-			g.Metrics.WorkCalls.Add(1)
-		case "respond":
-			g.Metrics.RespondCalls.Add(1)
-		default:
-			g.Metrics.DirectCalls.Add(1)
-		}
-		g.Metrics.Inflight.Add(1)
+		candidates = append(candidates, rankDeployments(md, ordinal, target.ID, eligible)...)
+	}
+	if len(candidates) == 0 {
+		return Response{}, &Error{Control: true, Code: "no_eligible_deployment", Message: "no deployment satisfies permissions and requested capabilities", Status: 403}
+	}
+	state := &streamState{}
+	op := operation{model: m.ID, request: &r, inputBytes: inputBytes, maxOutput: r.MaxTokens, purpose: r.Purpose, stream: sink != nil, state: state, deployments: candidates}
+	op.invoke = func(c context.Context, d Deployment) (callValue, error) {
 		native := r
-		native.Model = m.Upstream
-		emitted, sinkFailed := false, false
-		var v Response
+		native.Model = d.Upstream
+		var out Response
+		var err error
 		if sink == nil {
-			v, e = g.providers[m.Provider].Generate(callCtx, native)
+			out, err = g.providers[d.Provider].Generate(c, native)
 		} else {
-			v, e = g.providers[m.Provider].Stream(callCtx, native, func(event Event) error {
-				if err := check(); err != nil {
-					return err
+			out, err = g.providers[d.Provider].Stream(c, native, func(event Event) error {
+				if ce := ContextError(c); ce != nil {
+					return ce
 				}
-				emitted = true
-				err := sink(event)
-				sinkFailed = sinkFailed || err != nil
-				return err
+				state.emitted = true
+				if event.Type == "text_delta" && event.Text != "" && state.first == 0 {
+					state.first = time.Since(state.start)
+				}
+				se := sink(event)
+				state.sinkFailed = state.sinkFailed || se != nil
+				return se
 			})
 		}
-		permitErr := check()
-		if permitErr != nil {
-			e = permitErr
+		out.Model = r.Model
+		if !validUsage(out.Usage) {
+			out.Usage = Usage{}
+			err = ProtocolError("invalid usage counters")
 		}
-		g.Metrics.Inflight.Add(-1)
-		release()
-		v.Model = r.Model
-		if !validUsage(v.Usage) {
-			v.Usage = Usage{}
-			e = ProtocolError("invalid usage counters")
+		if err == nil {
+			err = ValidateResponse(r, out)
 		}
-		if e == nil {
-			e = ValidateResponse(r, v)
+		if err == nil {
+			err = validateStructured(r, out)
 		}
-		if v.Usage.Known {
-			g.Metrics.InputTokens.Add(v.Usage.InputTokens)
-			g.Metrics.OutputTokens.Add(v.Usage.OutputTokens)
-		}
-		if !v.Usage.Known || e != nil {
-			g.Metrics.UnknownUsage.Add(1)
-		}
-		outcome = classifyOutcome(e, sinkFailed || permitErr != nil)
-		outcome.Dispatched = true
-		if g.options.Controller == nil && outcome.Kind != OutcomeNeutral {
-			g.outcome(m.Provider, outcome.Kind)
-		}
-		if ce := finish(); ce != nil {
-			e = ce
-		}
-		if observer != nil {
-			if oe := observer.After(ctx, r, v, e); oe != nil {
-				return v, oe
-			}
-		}
-		if ce := ContextError(ctx); ce != nil {
-			e = ce
-		}
-		if e == nil {
-			return v, nil
-		}
-		g.Metrics.Errors.Add(1)
-		last = e
-		var ue *Error
-		if emitted || attempt == g.options.Retries || !errors.As(e, &ue) || !ue.Retryable || ue.Control || ctx.Err() != nil {
-			return v, e
-		}
-		delay := g.options.BaseBackoff * time.Duration(1<<attempt)
-		// Bounded deterministic jitter avoids correlated retry bursts without shared RNG state.
-		delay += time.Duration(time.Now().UnixNano() % int64(delay/2+1))
-		if ue.RetryAfter != "" {
-			if seconds, pe := strconv.Atoi(ue.RetryAfter); pe == nil && seconds >= 0 {
-				delay = time.Duration(seconds) * time.Second
-			} else if date, pe := http.ParseTime(ue.RetryAfter); pe == nil {
-				delay = time.Until(date)
-				if delay < 0 {
-					delay = 0
-				}
-			}
-		}
-		if delay > 30*time.Second {
-			return v, e
-		}
-		if d, ok := ctx.Deadline(); ok && time.Until(d) <= delay {
-			return v, e
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return v, context.Cause(ctx)
-		case <-timer.C:
-		}
-		g.Metrics.Retries.Add(1)
+		return callValue{response: out, usage: out.Usage}, err
 	}
-	return Response{}, last
+	out, e := g.execute(ctx, op)
+	return out.response, e
 }
 func (g *Gateway) acquire(id string) (func(), error) {
 	select {
@@ -342,12 +285,71 @@ func (g *Gateway) outcome(id string, kind OutcomeKind) {
 	}
 	g.circuits[id] = v
 }
-
-// Reject negative or implausibly large per-attempt usage before accounting.
+func deploymentCircuit(d Deployment) string { return d.ID + "\x00" + d.Provider + "\x00" + d.Upstream }
+func (g *Gateway) execute(ctx context.Context, op operation) (callValue, error) {
+	var out callValue
+	var last error
+	for n := 0; n <= g.options.Retries; n++ {
+		if e := ContextError(ctx); e != nil {
+			return out, e
+		}
+		var d Deployment
+		found := false
+		for scanned := 0; scanned < len(op.deployments); scanned++ {
+			candidate := op.deployments[(n+scanned)%len(op.deployments)]
+			if g.options.Controller == nil && g.open(deploymentCircuit(candidate)) {
+				continue
+			}
+			d = candidate
+			found = true
+			break
+		}
+		if !found {
+			e := &Error{Control: true, Code: "circuit_open", Message: "all eligible upstream circuits are open", Status: 503}
+			g.observeRejection(op.model, "__none__", op.purpose, e)
+			return out, e
+		}
+		out, last = g.attempt(ctx, op, d)
+		if last == nil {
+			return out, nil
+		}
+		g.Metrics.Errors.Add(1)
+		var ue *Error
+		if op.state.emitted || n == g.options.Retries || !errors.As(last, &ue) || !ue.Retryable || ue.Control || ctx.Err() != nil {
+			return out, last
+		}
+		delay := g.options.BaseBackoff * time.Duration(1<<n)
+		delay += time.Duration(time.Now().UnixNano() % int64(delay/2+1))
+		if ue.RetryAfter != "" {
+			if seconds, e := strconv.Atoi(ue.RetryAfter); e == nil && seconds >= 0 {
+				delay = time.Duration(seconds) * time.Second
+			} else if date, e := http.ParseTime(ue.RetryAfter); e == nil {
+				delay = time.Until(date)
+				if delay < 0 {
+					delay = 0
+				}
+			}
+		}
+		if delay > 30*time.Second {
+			return out, last
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+			return out, last
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return out, context.Cause(ctx)
+		case <-timer.C:
+		}
+		g.Metrics.Retries.Add(1)
+	}
+	return out, last
+}
 func validUsage(u Usage) bool {
 	return u.InputTokens >= 0 && u.OutputTokens >= 0 && u.InputTokens <= 1<<40 && u.OutputTokens <= 1<<40
 }
-
 func ValidateResponse(r Request, v Response) error {
 	if !validUsage(v.Usage) {
 		return ProtocolError("invalid usage counters")

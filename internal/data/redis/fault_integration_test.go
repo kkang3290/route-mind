@@ -257,7 +257,7 @@ func TestRedisPolicyLossCancelsLeaseWithoutRecreatingPolicy(t *testing.T) {
 
 func TestRedisWrongKeyTypeDoesNotPartiallyAllocate(t *testing.T) {
 	a, _, admin, _ := fixture(t, nil)
-	keys := a.keys("request", "alice", "unused")
+	keys := a.keys("request", "alice", "unused", "")
 	// Scope bucket is a hash, not a string. Its corruption is detected before ZADD.
 	if err := admin.Set(context.Background(), keys[3], "wrong-type", time.Minute).Err(); err != nil {
 		t.Fatal(err)

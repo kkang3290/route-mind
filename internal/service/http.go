@@ -21,6 +21,7 @@ import (
 
 	"github.com/kkang3290/route-mind/internal/biz"
 	"github.com/kkang3290/route-mind/internal/config"
+	cp "github.com/kkang3290/route-mind/internal/controlplane"
 	"github.com/kkang3290/route-mind/internal/reliability"
 	"github.com/kkang3290/route-mind/pkg/agent"
 	"github.com/kkang3290/route-mind/pkg/llm"
@@ -32,6 +33,10 @@ type Credential struct {
 	Key string
 }
 type Options struct {
+	Console             http.Handler
+	Admin               *AdminOptions
+	Managed             ManagedAdmission
+	Resolve             func(context.Context, cp.State) (Dependencies, error)
 	Admission           reliability.Admission
 	CoordinationMetrics func(io.Writer)
 	Server              config.Server
@@ -40,6 +45,7 @@ type Options struct {
 }
 type Dependencies = biz.Application
 type Handler struct {
+	admin                                                     http.Handler
 	options                                                   Options
 	app                                                       Dependencies
 	mux                                                       *http.ServeMux
@@ -70,8 +76,8 @@ func (w *responseWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 func New(o Options, a Dependencies) (http.Handler, error) {
-	if a.Catalog == nil || a.Gateway == nil || a.Engine == nil {
-		return nil, llm.Invalid("catalog, gateway and engine are required")
+	if a.Catalog == nil || a.Gateway == nil || a.Engine == nil && (!a.GatewayOnly || a.Store != nil) {
+		return nil, llm.Invalid("catalog and gateway are required; agent execution requires an engine")
 	}
 	if o.Server.MaxConcurrent <= 0 {
 		o.Server.MaxConcurrent = 32
@@ -101,7 +107,7 @@ func New(o Options, a Dependencies) (http.Handler, error) {
 			return nil, llm.Invalid("unauthenticated mode requires literal loopback listening")
 		}
 	}
-	if len(o.Principals) == 0 && !o.Server.AllowInsecureLocal {
+	if len(o.Principals) == 0 && !o.Server.AllowInsecureLocal && o.Managed == nil {
 		return nil, llm.Invalid("API authentication is required")
 	}
 	keys := map[string]bool{}
@@ -123,8 +129,15 @@ func New(o Options, a Dependencies) (http.Handler, error) {
 		backend = local
 	}
 	h := &Handler{options: o, app: a, mux: http.NewServeMux(), slots: make(chan struct{}, o.Server.MaxConcurrent), admission: backend, metricsAdmission: local}
+	if o.Admin != nil {
+		h.admin, err = NewAdmin(*o.Admin)
+		if err != nil {
+			return nil, err
+		}
+	}
 	h.mux.HandleFunc("/v1/chat/completions", h.compat("openai"))
 	h.mux.HandleFunc("/v1/messages", h.compat("anthropic"))
+	h.mux.HandleFunc("/v1/embeddings", h.embeddings)
 	h.mux.HandleFunc("/v1/models", h.models)
 	h.mux.HandleFunc("/v1/agent/runs", h.createRun)
 	h.mux.HandleFunc("/v1/agent/runs/", h.runResource)
@@ -145,7 +158,7 @@ func route(r *http.Request) string {
 		return "/v1/agent/runs/{id}"
 	}
 	switch r.URL.Path {
-	case "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/messages", "/v1/chat/completions", "/v1/agent/runs":
+	case "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/embeddings", "/v1/messages", "/v1/chat/completions", "/v1/agent/runs":
 		return r.URL.Path
 	}
 	return "unmatched"
@@ -178,6 +191,26 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 			h.options.Logger.Info("http_request", "request_id", w.Header().Get("X-Request-ID"), "method", r.Method, "route", route(r), "status", w.status, "duration_ms", time.Since(start).Milliseconds())
 		}
 	}()
+	if strings.HasPrefix(r.URL.Path, "/admin/api/") {
+		if h.admin == nil {
+			writeError(w, "openai", llm.Failure("not_enabled", "administration is not enabled", 404))
+		} else {
+			h.admin.ServeHTTP(w, r)
+		}
+		return
+	}
+	if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+		if h.admin == nil || h.options.Console == nil {
+			writeError(w, "openai", llm.Failure("not_enabled", "console is not enabled", 404))
+			return
+		}
+		if r.URL.Path == "/admin" {
+			http.Redirect(w, r, "/admin/", http.StatusTemporaryRedirect)
+			return
+		}
+		h.options.Console.ServeHTTP(w, r)
+		return
+	}
 	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 		if !method(w, r, "GET") {
 			return
@@ -193,7 +226,13 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 		return
 	}
-	p, e := h.authenticate(r)
+	var p config.Principal
+	var e error
+	if h.options.Managed != nil {
+		r, p, e = h.managedContext(r)
+	} else {
+		p, e = h.authenticate(r)
+	}
 	if e != nil {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeError(w, format(r), e)
@@ -223,6 +262,20 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	ctx = context.WithValue(permit.Context(), principalKey{}, p)
+	r = r.WithContext(ctx)
+	if h.options.Managed != nil {
+		w.Header().Set("X-Request-ID", llm.Metadata(ctx).RequestID)
+		defer func() {
+			rec := ctx.Value(recordKey{}).(*requestRecord)
+			if rec.started && !rec.ended {
+				cause := rec.failure
+				if cause == nil {
+					cause = llm.Failure("request_interrupted", "request did not complete", 500)
+				}
+				_ = h.endInference(r, cause)
+			}
+		}()
+	}
 	w.requestContext = ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = http.NewResponseController(w).SetReadDeadline(deadline)
@@ -318,7 +371,7 @@ func readBody(w http.ResponseWriter, r *http.Request, max int) ([]byte, error) {
 	}
 	return b, nil
 }
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeJSON(w http.ResponseWriter, status int, v any) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		status = 500
@@ -326,7 +379,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	n, err := w.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	return err
 }
 func writeError(w http.ResponseWriter, f string, e error) {
 	ue := llm.AsError(e)
@@ -350,6 +407,11 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 			writeError(w, f, e)
 			return
 		}
+		r, e = h.beginInference(r, req.Model, o.Stream, "")
+		if e != nil {
+			writeError(w, f, e)
+			return
+		}
 		p := r.Context().Value(principalKey{}).(config.Principal)
 		var sink llm.Sink
 		var encoder *protocol.Encoder
@@ -367,10 +429,11 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 			}
 			lazy.at = time.Now()
 		}
-		out, e := h.app.Execute(r.Context(), p, req, sink)
+		out, e := h.application(r).Execute(r.Context(), p, req, sink)
 		if e == nil {
 			e = llm.ContextError(r.Context())
 		}
+		e = h.endInference(r, e)
 		if e != nil {
 			if lazy.started {
 				h.streamFailed(w, r, e)
@@ -394,10 +457,31 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
-		_, _ = w.Write(b)
+		if _, err := w.Write(b); err != nil {
+			h.streamFailed(w, r, err)
+		}
 	}
 }
 func (h *Handler) streamFailed(w http.ResponseWriter, r *http.Request, e error) {
+	if h.options.Managed != nil {
+		if rec, ok := r.Context().Value(recordKey{}).(*requestRecord); ok && rec.started {
+			rec.deliveryFailed = true
+			c, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+			status := 200
+			if rw, ok := w.(*responseWriter); ok && rw.status != 0 {
+				status = rw.status
+			}
+			failure := h.options.Managed.EndRequest(c, rec.id, cp.RequestEnd{Status: "failed", Delivery: "failed", ErrorCode: llm.AsError(e).Code, HTTPStatus: status})
+			cancel()
+			if failure == nil {
+				rec.ended = true
+				rec.failure = e
+			}
+			if failure != nil && h.options.Logger != nil {
+				h.options.Logger.Error("delivery_accounting_failed", "request_id", rec.id, "code", llm.AsError(failure).Code)
+			}
+		}
+	}
 	h.failures.Add(1)
 	if h.options.Logger != nil {
 		h.options.Logger.Warn("stream_failed", "request_id", w.Header().Get("X-Request-ID"), "route", route(r), "code", llm.AsError(e).Code)
@@ -410,8 +494,8 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	}
 	p := r.Context().Value(principalKey{}).(config.Principal)
 	data := []any{}
-	for _, m := range h.app.Catalog.Models() {
-		if slices.Contains(p.Models, m.ID) && slices.Contains(p.Providers, m.Provider) {
+	for _, m := range h.application(r).Catalog.Models() {
+		if slices.Contains(p.Models, m.ID) && m.Permits(p.Providers) {
 			data = append(data, map[string]any{"id": m.ID, "object": "model", "created": 0, "owned_by": "route-mind"})
 		}
 	}
@@ -426,6 +510,7 @@ func (h *Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	m := &h.app.Gateway.Metrics
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	h.app.Gateway.WritePrometheus(w)
 	if h.options.CoordinationMetrics != nil {
 		h.options.CoordinationMetrics(w)
 	}

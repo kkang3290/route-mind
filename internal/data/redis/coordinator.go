@@ -26,6 +26,7 @@ import (
 
 type ProviderIdentity struct{ ID, Format, Endpoint string }
 type Policy struct {
+	Resources                                          map[string]string // trusted Provider connection -> shared quota resource
 	RequestLimit, PrincipalLimit, RatePerMinute, Burst int
 	UpstreamLimit, ProviderLimit, CircuitFailures      int
 	CircuitCooldown                                    time.Duration
@@ -92,6 +93,23 @@ func New(parent context.Context, raw string, s reliability.Settings, p Policy) (
 		u.Host = strings.ToLower(u.Host)
 		item.Endpoint = u.String()
 	}
+	resources := map[string]string{}
+	for id := range providers {
+		resource := p.Resources[id]
+		if resource == "" {
+			resource = id
+		}
+		if len(resource) > 128 {
+			return nil, errors.New("invalid coordination resource identity")
+		}
+		resources[id] = resource
+	}
+	for id := range p.Resources {
+		if !providers[id] {
+			return nil, errors.New("resource registry references an unknown provider")
+		}
+	}
+	p.Resources = resources
 	sort.Slice(p.Providers, func(i, j int) bool { return p.Providers[i].ID < p.Providers[j].ID })
 	// Exclude secrets and instance-specific transport/listener settings. A protocol
 	// change must bump this version and use the documented drain procedure.
@@ -99,7 +117,7 @@ func New(parent context.Context, raw string, s reliability.Settings, p Policy) (
 		Version               int
 		Policy                Policy
 		TTL, Renew, Operation int
-	}{1, p, s.LeaseTTLMS, s.RenewIntervalMS, s.OperationTimeoutMS})
+	}{2, p, s.LeaseTTLMS, s.RenewIntervalMS, s.OperationTimeoutMS})
 	sum := sha256.Sum256(encoded)
 	opts, err := goredis.ParseURL(raw)
 	if err != nil {
@@ -176,6 +194,16 @@ func (c *Coordinator) Close() error {
 }
 
 func (c controller) Acquire(ctx context.Context, scope string) (llm.Permit, error) {
+	return c.acquire(ctx, scope, "")
+}
+func (c controller) AcquireDeployment(ctx context.Context, d llm.Deployment) (llm.Permit, error) {
+	if c.kind != "upstream" || d.ID == "" || len(d.ID) > 256 || d.Upstream == "" || len(d.Upstream) > 256 || d.Resource != c.coordinator.policy.Resources[d.Provider] {
+		return nil, &llm.Error{Control: true, Code: "invalid_request", Message: "deployment is outside registered quota resources", Status: 400}
+	}
+	binding, _ := json.Marshal([]string{d.ID, d.Provider, d.Upstream})
+	return c.acquire(ctx, d.Provider, string(binding))
+}
+func (c controller) acquire(ctx context.Context, scope, circuit string) (llm.Permit, error) {
 	owner := c.coordinator
 	if err := llm.ContextError(ctx); err != nil {
 		return nil, err
@@ -184,7 +212,7 @@ func (c controller) Acquire(ctx context.Context, scope string) (llm.Permit, erro
 		return nil, &llm.Error{Control: true, Code: "invalid_request", Message: "invalid coordination scope", Status: 400}
 	}
 	id := uniqueID()
-	keys := owner.keys(c.kind, scope, id)
+	keys := owner.keys(c.kind, scope, id, circuit)
 	started := time.Now()
 	err := owner.execute(ctx, keys, "acquire", c.kind, id, llm.AttemptOutcome{Kind: llm.OutcomeNeutral})
 	if err != nil {
@@ -211,14 +239,21 @@ func (c controller) Acquire(ctx context.Context, scope string) (llm.Permit, erro
 	return permit, nil
 }
 
-func (c *Coordinator) keys(kind, scope, id string) []string {
+func (c *Coordinator) keys(kind, scope, id, circuit string) []string {
+	if kind == "upstream" {
+		scope = c.policy.Resources[scope]
+	}
 	hash := sha256.Sum256([]byte(scope))
 	subject := hex.EncodeToString(hash[:])
-	state := "bucket:"
+	state := "bucket:" + subject
 	if kind == "upstream" {
-		state = "circuit:"
+		state = "circuit:" + subject
+		if circuit != "" {
+			binding := sha256.Sum256([]byte(circuit))
+			state = "circuit:" + hex.EncodeToString(binding[:])
+		}
 	}
-	return []string{c.prefix + "policy", c.prefix + kind + ":global", c.prefix + kind + ":scope:" + subject, c.prefix + kind + ":" + state + subject, c.prefix + kind + ":permit:" + id}
+	return []string{c.prefix + "policy", c.prefix + kind + ":global", c.prefix + kind + ":scope:" + subject, c.prefix + kind + ":" + state, c.prefix + kind + ":permit:" + id}
 }
 
 func (c *Coordinator) execute(parent context.Context, keys []string, action, kind, id string, o llm.AttemptOutcome) error {

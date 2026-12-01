@@ -23,7 +23,7 @@ func Handler() http.Handler {
 		f := "openai"
 		if r.URL.Path == "/v1/messages" {
 			f = "anthropic"
-		} else if r.URL.Path != "/v1/chat/completions" {
+		} else if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/embeddings" {
 			http.NotFound(w, r)
 			return
 		}
@@ -38,6 +38,34 @@ func Handler() http.Handler {
 		b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if e != nil {
 			w.WriteHeader(413)
+			return
+		}
+		w.Header().Set("X-Request-ID", "mock_"+llm.NewAttemptID())
+		if r.URL.Path == "/v1/embeddings" {
+			req, e := protocol.DecodeEmbeddingRequest(b)
+			if e != nil {
+				w.WriteHeader(400)
+				return
+			}
+			dimensions := req.Dimensions
+			if dimensions == 0 {
+				dimensions = 3
+			}
+			if dimensions*len(req.Input) > 262144 {
+				w.WriteHeader(400)
+				return
+			}
+			out := llm.EmbeddingResponse{Model: req.Model, Usage: llm.Usage{Known: true, InputTokens: int64(len(req.Input) * 2)}}
+			for i := range req.Input {
+				v := make([]float64, dimensions)
+				for j := range v {
+					v[j] = float64((i+j)%10) / 10
+				}
+				out.Data = append(out.Data, llm.Embedding{Index: i, Embedding: v})
+			}
+			data, _ := protocol.EncodeEmbeddingResponse(out)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(data)
 			return
 		}
 		req, opts, e := protocol.DecodeRequest(f, b)
@@ -143,6 +171,10 @@ func Handler() http.Handler {
 				}
 			}
 			out.Content = []llm.Block{{Type: "text", Text: text}}
+		}
+		if req.ResponseFormat != nil && req.ResponseFormat.Type != "text" {
+			out.Content = []llm.Block{{Type: "text", Text: `{"mock":true}`}}
+			out.FinishReason = "stop"
 		}
 		if !opts.Stream {
 			b, _ = protocol.EncodeResponse(f, out)

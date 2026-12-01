@@ -11,3 +11,8 @@ bin
 *.log
 coverage.out
 .claude
+web/node_modules
+web/test-results
+web/playwright-report
+web/*.tsbuildinfo
+internal/webui/dist

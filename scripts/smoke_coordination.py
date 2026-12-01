@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Verify two real Kratos processes using isolated PostgreSQL, Redis and mocks.
 
-Requires migrated TEST_DATABASE_URL (*_test) and a disposable literal-loopback
-TEST_REDIS_URL (redis://). Never uses production DATABASE_URL/REDIS_URL defaults.
-Run: python3 -I scripts/smoke_coordination.py
+Requires TEST_DATABASE_URL (*_test) and a disposable literal-loopback
+TEST_REDIS_URL (redis://). The Go fixture owns one migrated schema per phase.
+Never uses production DATABASE_URL/REDIS_URL defaults.
+Run: make coordination-smoke
 """
 import concurrent.futures
 import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import socketserver
@@ -217,7 +219,7 @@ def http_ready(base, proc, path="/readyz"):
         return False
 
 
-def config_text(namespace, address, mock_address, rate=100000, burst=100, upstream=1):
+def config_text(namespace, address, mock_address, schema, rate=100000, burst=100, upstream=1):
     # A complete task-owned test configuration: do not mutate production YAML or
     # rely on textual replacements of defaults that may change independently.
     return f"""server:
@@ -250,7 +252,7 @@ agent:
   providers: [mock]
 database:
   url_env: DATABASE_URL
-  schema: public
+  schema: {schema}
   allow_insecure: true
 coordination:
   mode: redis
@@ -276,7 +278,9 @@ def main():
     if not urlparse(dsn).path.endswith("_test"):
         raise RuntimeError("TEST_DATABASE_URL must select a disposable *_test database")
     parsed = loopback_url(raw_redis, "redis")
-    subprocess.run(["make", "build"], cwd=ROOT, check=True)
+    schema, selected_phase = os.environ.get("RM_SMOKE_SCHEMA", ""), os.environ.get("RM_SMOKE_PHASE", "")
+    if not re.fullmatch(r"rm_test_[a-f0-9]{32}", schema) or selected_phase not in ("rate", "capacity", "breaker", "crash", "outage"):
+        raise RuntimeError("run make coordination-smoke: an owned Go test schema and phase are required")
     results = {"gateway_instances": 2, "paid_provider_calls": 0}
     key = "coordination-smoke-" + uuid.uuid4().hex
     wire = RedisWire(raw_redis)
@@ -291,6 +295,8 @@ def main():
     commands_before, smoke_started = command_count(), time.monotonic()
     try:
         for phase, delay, failures in (("rate", "0s", 0), ("capacity", "500ms", 0), ("breaker", "500ms", 1), ("crash", "5s", 0), ("outage", "5s", 0)):
+            if phase != selected_phase:
+                continue
             namespace = "smoke-" + uuid.uuid4().hex
             prefix = "route-mind:{" + namespace + "}:"
             marker, owner = prefix + "test-owner", uuid.uuid4().hex.encode()
@@ -326,8 +332,10 @@ def main():
                     gateways = []
                     for index, port in enumerate((a_port, b_port)):
                         path = directory / ("gateway-" + str(index) + ".yaml")
-                        path.write_text(config_text(namespace, "127.0.0.1:" + str(port), "127.0.0.1:" + str(mock_port), rate=1 if phase == "rate" else 100000, burst=2 if phase == "rate" else 100, upstream=2 if phase == "rate" else 1))
-                        proc = owned.launch([str(ROOT / "bin/route-mind"), "-conf", str(path)])
+                        path.write_text(config_text(namespace, "127.0.0.1:" + str(port), "127.0.0.1:" + str(mock_port), schema, rate=1 if phase == "rate" else 100000, burst=2 if phase == "rate" else 100, upstream=2 if phase == "rate" else 1))
+                        if index == 0:
+                            subprocess.run([str(ROOT / "bin/route-mind"), "bootstrap", "-conf", str(path)], cwd=ROOT, env=env, check=True)
+                        proc = owned.launch([str(ROOT / "bin/route-mind"), "serve", "-conf", str(path)])
                         gateways.append(proc)
                         base = (a_base, b_base)[index]
                         wait_until(lambda: http_ready(base, proc), "gateway readiness")

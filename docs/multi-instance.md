@@ -1,8 +1,8 @@
-# 多实例网关协调（Redis 协议 v1）
+# 多实例网关协调（Redis 协议 v2）
 
 ## 解决什么，不解决什么
 
-`coordination.mode: local` 是默认值，无需 Redis；额度与熔断只在当前进程内有效。
+`coordination.mode: local` 是默认值，无需 Redis；短期基础设施限流/容量与熔断只在当前进程内有效。full 模式的持久业务政策始终由 PostgreSQL 共享执行。
 `mode: redis` 将以下状态放到一个 namespace 下共享：
 
 | 配置 | Redis 模式含义 |
@@ -10,24 +10,26 @@
 | `server.rate_per_minute` / `burst` | 每个已认证 principal 的集群 token bucket |
 | `server.max_concurrent` | 集群活跃 HTTP 请求上限 |
 | `server.per_principal_concurrent` | 同 principal 的集群活跃请求上限 |
-| `gateway.max_concurrent` / `provider_concurrent` | 集群全局 / Provider 上游 attempt 上限 |
-| `gateway.circuit_failures` / `circuit_cooldown_seconds` | 共享 Provider 熔断阈值 / 冷却时间 |
+| `gateway.max_concurrent` / `provider_concurrent` | 集群全局 / 注册资源池上游 attempt 上限；多个连接可共享池 |
+| `gateway.circuit_failures` / `circuit_cooldown_seconds` | 共享 Deployment 熔断阈值 / 冷却时间 |
 
-每进程仍有有限硬容量保护，但不会再扣另一份业务 token 或运行第二套 Provider 熔断器。入口与上游是**独立资源池**：Agent 每个 decision/work/respond/retry 获取上游许可，整个 HTTP 请求只扣一次入口 token；等待客户端工具时 HTTP 返回并释放入口许可。
+每进程仍有有限硬容量保护，但不会再扣另一份基础设施 token 或运行第二套 Deployment 熔断器。入口与上游是**独立资源池**：Agent 每个 decision/work/respond/retry 获取上游许可，整个 HTTP 请求只扣一次入口 token；等待客户端工具时 HTTP 返回并释放入口许可。
 
-Redis 只存配额、租约、摘要和健康状态；principal 使用已认证 ID 的 SHA-256 摘要，不使用 API Key、IP 或任意客户端 header。Redis 不存 prompt、response、工具参数或 Run。PostgreSQL 继续负责 Run、幂等、revision/operation CAS；不新增数据库迁移。
+Redis 只存配额、租约、摘要和健康状态；principal 使用已认证 ID 的 SHA-256 摘要，不使用 API Key、IP 或任意客户端 header。Redis 不存 prompt、response、工具参数或 Run。PostgreSQL 负责 Run、幂等、revision/operation CAS，以及 managed 身份、业务额度/金额预算和持久调用账本；v2 控制面有独立 additive migration。Redis 的限流是基础设施保护，不是持久业务账本。
 
 **这不是完整 HA 调度系统**：没有后台队列、Agent Worker、执行中 Run 自动接管、SSE 重放或 Exactly-once。Redis 许可不是 Run 推进权，也不能 fence 外部 Provider：网络分区、进程暂停、取消不及时、Redis 异步复制/故障切换丢状态时，不能保证真实远端物理在途数绝不超过额度。
 
 ## 本机双实例演示
 
-先完成 README 的 PostgreSQL 迁移、DML 授权与环境变量配置，启动 `make mock`。然后：
+先完成 README 的 PostgreSQL 迁移、DML 授权与环境变量配置，启动 `make mock`。首次空 managed schema 使用 Redis 配置 bootstrap；已经按 local 配置初始化的 schema 必须走下文资源 epoch 排空安装，不能直接重新 bootstrap：
 
 ```sh
 docker compose --profile redis up -d --wait redis
 export REDIS_URL='redis://127.0.0.1:56379/0'
 make build
-bin/route-mind -conf configs/redis.example.yaml
+# 仅首次空 schema：
+bin/route-mind bootstrap -conf configs/redis.example.yaml
+bin/route-mind serve -conf configs/redis.example.yaml
 # 另一个终端：复制示例到自己的配置文件，只把 server.address 改为 127.0.0.1:8001，
 # 保持 namespace、限额、Provider 映射和租约参数相同，再启动第二个进程。
 ```
@@ -64,32 +66,9 @@ ACL 必须同时允许脚本调用及其中的数据命令；不需要 SCRIPT FL
 
 首次初始化仅 SETNX；不一致拒绝启动/就绪/新许可。策略 key 无自动 TTL，运行时丢失不会由活跃副本自动补建。普通密钥轮换且映射/策略不变无需修改摘要。
 
-**不支持热变更或混合协议版本滚动升级。** 同协议策略变更流程：
+**不支持基础设施策略热变更或混合协议滚动升级。** 在线路由/权重/价格发布不改 Redis 资源策略。连接/池映射、容量、租约或协议变更必须走[managed 排空、停止旧副本、离线 install-resources、重启验证与恢复准入](managed-gateway.md#资源redis-v2-升级停机切换不双-namespace-分流)；安装保持所有业务账户与未知预留。
 
-1. 从负载均衡移除所有旧副本，排空请求并停止它们；确认没有旧副本、重连或在途协调命令。等待旧 TTL 加操作/网络余量，必要时等待更长的外部调用取消。
-2. 在隔离预演环境用目标版本和相同策略生成新摘要，读取其精确 `policy` key。不要猜测/手改 JSON 摘要或借启动失败覆盖线上值。
-3. 使用独立运维身份，读取并记录线上**精确**策略 key 的旧摘要，检查 request/upstream 两个 global ZSET 无有效 score。以下 CAS 同时再次检查；`OLD_DIGEST`/`NEW_DIGEST` 是 64 位十六进制摘要，不是密码：
-
-```sh
-# redis-cli 连接使用已验证 TLS、运维 ACL 和安全的认证输入；此处省略连接参数。
-# 所有旧副本必须已停止，脚本检查不能代替排空。
-redis-cli EVAL '
-  if #ARGV[2] ~= 64 or not string.match(ARGV[2], "^%x+$") then return 0 end
-  if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
-  local t = redis.call("TIME")
-  local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
-  for i=2,3 do
-    if redis.call("ZCOUNT", KEYS[i], "("..now, "+inf") ~= 0 then return 0 end
-  end
-  redis.call("SET", KEYS[1], ARGV[2]); return 1
-' 3 'route-mind:{YOUR_NAMESPACE}:policy' \
-    'route-mind:{YOUR_NAMESPACE}:request:global' \
-    'route-mind:{YOUR_NAMESPACE}:upstream:global' "$OLD_DIGEST" "$NEW_DIGEST"
-```
-
-4. 只有返回 1 才启动新版本并检查 readyz。返回 0 或错误时停止操作、查明原因，不能删整个 namespace、清空 token 桶/熔断或 FLUSHDB。旧策略下的 token 数量不会被重置为新的 burst；降低 burst 时下次补充会按新上限截断。
-
-协议不兼容升级改用新 namespace，但仍必须先把旧流量完全排空，不能让新旧池同时服务来放大总额度。策略 key 丢失/Redis 数据丢失需要人工确认并恢复；重启实例可能初始化缺失策略，因此事故期间先停流量，不能用不断重启代替一致性恢复。
+v1/v2 摘要明确不兼容，运行时不覆盖原 policy key。升级选择新 namespace **只能发生在旧流量已经停止之后**，不能让两个池同时服务来放大额度。不提供在线覆盖摘要、删 key 或 FLUSHDB 的“修复”路径。策略 key 丢失/Redis 数据丢失需要人工确认、停流量与恢复，不能用不断重启代替一致性恢复。
 
 ## 租约与失败语义
 
@@ -115,7 +94,7 @@ export TEST_REDIS_URL='redis://127.0.0.1:6379/0'
 export TEST_DATABASE_URL='postgres://test_admin:YOUR_TEST_PASSWORD@127.0.0.1:5432/route_mind_test?sslmode=disable'
 make coordination-integration  # Redis，无需 PostgreSQL
 make integration-all           # PostgreSQL + Redis + HTTP 组合，race
-# 先通过独立迁移身份对专用测试库 up；再使用运行身份：
+# Go fixture 创建/迁移并验证归属后清理临时 schema：
 make coordination-smoke
 ```
 

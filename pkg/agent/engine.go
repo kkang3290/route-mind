@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -41,7 +40,7 @@ func (e *Engine) ValidateRun(r *Run) error {
 	}
 	if d, ok := e.decider.(interface{ ModelID() string }); ok {
 		m, exists := e.catalog.Get(d.ModelID())
-		if !exists || m.ID == "auto" || (len(r.AllowedProviders) > 0 && !slices.Contains(r.AllowedProviders, m.Provider)) {
+		if !exists || m.ID == "auto" || (len(r.AllowedProviders) > 0 && !m.Permits(r.AllowedProviders)) {
 			return llm.Failure("no_eligible_model", "decision model violates the current routing policy", 400)
 		}
 	}
@@ -54,6 +53,16 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 	defer r.advanceMu.Unlock()
 	if r.Status != "running" {
 		return llm.Failure("conflict", "run is not ready to advance", 409)
+	}
+	metadata := llm.Metadata(parent)
+	metadata.RunID = r.ID
+	metadata.OperationID = r.OperationID
+	if d, ok := e.decider.(interface{ ModelID() string }); ok {
+		metadata.DecisionModel = d.ModelID()
+	}
+	parent = llm.WithCallMetadata(parent, metadata)
+	if len(r.AllowedModels) > 0 && len(r.AllowedProviders) > 0 {
+		parent = llm.RestrictCall(parent, r.AllowedModels, r.AllowedProviders)
 	}
 	ctx, cancel := context.WithDeadline(parent, r.DeadlineAt)
 	defer cancel()
@@ -113,7 +122,7 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 				return llm.Failure("budget_exhausted", "model call budget exhausted", 429)
 			}
 			m, ok := e.catalog.Get(request.Model)
-			if !ok || (len(r.AllowedProviders) > 0 && !slices.Contains(r.AllowedProviders, m.Provider)) {
+			if !ok || (len(r.AllowedProviders) > 0 && !m.Permits(r.AllowedProviders)) {
 				observationMu.Unlock()
 				return llm.Invalid("model outside run policy")
 			}

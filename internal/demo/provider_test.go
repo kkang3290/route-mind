@@ -13,6 +13,25 @@ import (
 	"github.com/kkang3290/route-mind/pkg/llm/providers/transport"
 )
 
+func TestOfflineMockSupportsRealEmbeddingAndStructuredAdapters(t *testing.T) {
+	up := httptest.NewServer(demo.Handler())
+	defer up.Close()
+	p, e := openai.New(transport.Options{BaseURL: up.URL + "/v1", AllowHTTP: true, APIKey: "local-mock-only"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer p.Close()
+	v, e := p.Embed(context.Background(), llm.EmbeddingRequest{Model: "mock-embedding", Input: []string{"hello", "world"}, Dimensions: 3})
+	if e != nil || len(v.Data) != 2 || len(v.Data[0].Embedding) != 3 || !v.Usage.Known {
+		t.Fatalf("offline embedding: %+v %v", v, e)
+	}
+	r := llm.Request{Model: "mock-small", Messages: []llm.Message{llm.TextMessage("user", "hello")}, MaxTokens: 32, ResponseFormat: &llm.ResponseFormat{Type: "json_object"}}
+	out, e := p.Generate(context.Background(), r)
+	if e != nil || out.Text() != `{"mock":true}` {
+		t.Fatalf("offline structured: %+v %v", out, e)
+	}
+}
+
 func TestOfflineDemoExercisesThreeRealExecutionSteps(t *testing.T) {
 	up := httptest.NewServer(demo.Handler())
 	defer up.Close()

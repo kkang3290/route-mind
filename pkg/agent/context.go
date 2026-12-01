@@ -43,6 +43,7 @@ func buildRequest(r *Run, model llm.Model, d Decision) (llm.Request, error) {
 		request.Temperature = r.Input.Temperature
 		request.TopP = r.Input.TopP
 		request.Stop = r.Input.Stop
+		request.ResponseFormat = r.Input.ResponseFormat
 	}
 	if request.InputBytes() > r.Limits.MaxHistoryBytes {
 		return request, llm.Invalid("run context exceeds history limit")
@@ -57,7 +58,7 @@ func (e *Engine) view(r *Run, stream bool) (View, error) {
 		v.Tools = nil
 	}
 	for _, model := range e.catalog.Models() {
-		if model.ID == "auto" || (len(r.AllowedModels) > 0 && !slices.Contains(r.AllowedModels, model.ID)) || (len(r.AllowedProviders) > 0 && !slices.Contains(r.AllowedProviders, model.Provider)) {
+		if model.Kind != "chat" || model.ID == "auto" || (len(r.AllowedModels) > 0 && !slices.Contains(r.AllowedModels, model.ID)) || (len(r.AllowedProviders) > 0 && !model.Permits(r.AllowedProviders)) {
 			continue
 		}
 		candidate := Candidate{Model: model}
@@ -75,7 +76,7 @@ func (e *Engine) view(r *Run, stream bool) (View, error) {
 			if err != nil {
 				continue
 			}
-			if _, err = e.catalog.Resolve(request, stream && action == "respond"); err == nil {
+			if _, err = e.catalog.Resolve(request, stream && action == "respond"); err == nil && model.PermitsRequest(request, stream && action == "respond", r.AllowedProviders) {
 				candidate.Actions = append(candidate.Actions, action)
 			}
 		}

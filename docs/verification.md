@@ -2,10 +2,12 @@
 
 ## 本地检查
 
-需要 Go 1.26.11+。默认单元测试只使用本地假上游，不需要 Provider 密钥，也不会调用付费模型。
+需要 Go 1.26.11+、Node 24.14.1 / npm 11.11.0。先 `make frontend-install`（冻结锁文件、禁用 lifecycle scripts）。默认单元测试只使用本地假上游，不需要真实 Provider 密钥，也不会调用付费模型。
 
 ```sh
-make check       # unit、race、vet、迁移完整性、三个二进制构建
+make check       # Go unit/race/vet、React type/lint/test、契约漂移、嵌入资产构建及迁移完整性
+npm --prefix web audit --audit-level=high
+npm --prefix web audit signatures
 make vuln        # 固定版本 govulncheck，需要访问漏洞数据库
 go mod verify
 ```
@@ -30,6 +32,9 @@ make integration
 - 混合工具暂停/恢复、执行取消、结果未知、deadline 收敛和级联清理。
 - 调用前后检查点失败不重放外部调用，最终持久化失败不发送 SSE 成功结束事件。
 - fresh/repeated up、down/up、dirty 阻断、事务回滚、迁移锁、人工恢复、样本数据升级和只读启动检查。
+- managed 身份/Key/session、实时 policy 与配置发布 CAS、已发布绑定不可重写、资源 epoch 排空安装 fence。
+- 并发 Key 的父级预算原子预留、实际用量超过预留完整记账、崩溃 dispatch 转 unknown 保留金额、旧月未决金额约束新月、带证据与版本的对账、已结清汇总清理不重置账户。
+- 可插拔 token estimator 同时驱动 token/费用预留并保存版本；非法估算和 malformed attempt ID 在存储不可用时也先返回边界校验错误。
 
 初版升级测试使用 fixture；后续版本应增加从上一发布 schema 升级的数据保留测试。
 
@@ -45,23 +50,32 @@ make integration-all          # 同时要求 TEST_DATABASE_URL 和 TEST_REDIS_UR
 
 ## 真实进程烟测
 
-先对专用测试库执行迁移并授权，建议使用仅 DML 的 app 角色运行烟测：
+Go fixture 在专用 `_test` 库中创建有归属标记的随机 schema、迁移后调用真实二进制脚本，结束时核对 ownership 后清理：
 
 ```sh
-export TEST_DATABASE_URL='postgres://test_app:YOUR_TEST_PASSWORD@127.0.0.1:5432/route_mind_test?sslmode=disable'
-python3 -I scripts/smoke.py
+export TEST_DATABASE_URL='postgres://test_admin:YOUR_TEST_PASSWORD@127.0.0.1:5432/route_mind_test?sslmode=disable'
+make smoke
 ```
 
-脚本构建并启动 Gateway 和本地 mock，通过 curl 验证 12 组协议请求、3 步/6 次调用的 Agent 路由、混合工具、真实进程重启恢复及重复请求去重。它拒绝占用已有的 8000/18081 listener，仅停止自己启动的进程；业务子进程不接收迁移凭据。
+Makefile 先构建二进制与资产，脚本显式 bootstrap 并启动 Gateway 和本地 mock，通过 curl 验证 12 组协议请求、3 步/6 次调用的 Agent 路由、混合工具、真实进程重启恢复及重复请求去重。它拒绝占用已有的 8000/18081 listener，仅停止自己启动的进程；业务子进程不接收迁移凭据。
 
-每轮烟测使用独立幂等命名空间，可重复运行而不删除已有测试数据。批量请求使用临时限流配置，不改变服务默认限额。CI 的烟测使用其隔离测试库管理员，运行身份权限另由集成测试检查。
+每轮使用独立 schema 和幂等命名空间，不修改 public 或既有测试数据。批量请求使用临时限流配置，不改变服务默认限额。CI fixture 使用隔离测试库管理员；生产运行身份不能 DDL 的约束另由真实权限集成测试验证。
+
+## 真实浏览器验收
+
+```sh
+npm --prefix web exec playwright -- install chromium
+make browser
+```
+
+fixture 启动真实 Go 应用、两个实例、独立 PostgreSQL schema 和本地确定性 mock；Playwright 不 mock 管理 API。覆盖管理员会话、项目/主体/一次性 Key、双 Deployment 草稿/验证/确认发布、真实 HTTP/SSE/embedding 派发与账本、下调预算/跨副本撤销时上游调用数不增长、回滚 desired/applied、CSRF、退出和移动端溢出。截图仅在密钥确认清除后采集；不自动保存视频或浏览器 trace，以免凭据进入产物。查看 `web/test-results` 截图后才能声称视觉检查。
 
 ## 容器与 CI
 
 CI 的 PostgreSQL + Redis 7.4.8 隔离服务运行组合集成 race，再运行原烟测和双进程烟测：
 
 ```sh
-# 专用测试库已经迁移并授权；仅使用本地确定性 mock：
+# fixture 自动迁移自己的 schema；仅使用本地确定性 mock：
 make coordination-smoke
 ```
 
@@ -72,13 +86,15 @@ make coordination-smoke
 ```sh
 docker build --target runtime -t route-mind:local .
 docker build --target migration -t route-mind-migrate:local .
+TEST_RUNTIME_IMAGE=route-mind:local TEST_MIGRATION_IMAGE=route-mind-migrate:local \
+  python3 -I scripts/smoke_image.py
 ```
 
 镜像验证需要访问基础镜像仓库。本机二进制测试不能替代镜像构建/启动验证；CI 结果以对应提交的 GitHub Actions 为准。
 
 ## 已知依赖告警
 
-2026-11-25 对含 go-redis/v9 v9.24.0 的锁定依赖重新运行 `go mod verify`、govulncheck 及 verbose 扫描：0 个可达漏洞，仍有 1 个 package 级和 5 个 module 级未调用告警；这不等于所有依赖零告警，也不保证不存在未知漏洞。新增 Redis 依赖和传递依赖通过模块 checksum 校验；x/sys 已升级 v0.50.0，原 GO-2026-5024 不再出现。
+2026-12-01 对含 go-redis/v9 v9.24.0 的锁定依赖重新运行 `go mod verify` 与固定版本 govulncheck：0 个可达漏洞，仍有 1 个 package 级和 5 个 module 级未调用告警；这不等于所有依赖零告警，也不保证不存在未知漏洞。新增 Redis 依赖和传递依赖通过模块 checksum 校验；x/sys 已升级 v0.50.0，原 GO-2026-5024 不再出现。React 的 native `npm audit` 为 0 漏洞；269 个包注册表签名与 105 个 provenance attestations 已验证，签名不等于没有未知恶意行为。
 
 | Advisory | 模块 | 修复版本 | 暂缓原因 |
 |---|---|---|---|

@@ -2,7 +2,7 @@
 
 ## 身份和部署顺序
 
-业务运行角色只需目标 schema 的 USAGE、四张应用表的 SELECT/INSERT/UPDATE/DELETE、identity sequence 的 USAGE，以及 schema_migrations 的 SELECT。不能 CREATE/ALTER/DROP，不能修改迁移元数据。DDL 角色是单独 job 的身份，业务容器**不要注入** MIGRATION_DATABASE_URL。
+业务运行角色只需目标 schema 的 USAGE、本版显式列出的 Run 与 managed 控制面/账本表的 SELECT/INSERT/UPDATE/DELETE、identity sequence 的 USAGE，以及 schema_migrations 的 SELECT。不能 CREATE/ALTER/DROP，不能修改迁移元数据。DDL 角色是单独 job 的身份，业务容器**不要注入** MIGRATION_DATABASE_URL。
 
 开发环境 `deploy/dev-init.sql` 创建两个 NO SUPERUSER/CREATEDB/CREATEROLE 身份并收紧 public schema CREATE；`deploy/dev-grants.sql` 是迁移后的显式授权。生产由 DBA 用审核过的角色/schema 名执行等价 SQL，不能直接复制开发密码。app 用户不能设置成数据库 owner 或 schema owner；别使用超级用户运行服务。
 
@@ -11,8 +11,9 @@
 1. 备份，验证恢复能力，固定本次应用/迁移镜像版本。
 2. 独立 migration job 注入 DDL 凭据、正确 DATABASE_SCHEMA，执行 up；失败阻断发布。
 3. 以 DDL 身份执行本版显式 DML/metadata 只读授权；新增表须审核后纳入授权。
-4. 启动业务副本，仅注入运行凭据；只读 CheckSchema 通过才就绪。
-5. 观察错误、延迟、锁等待及 Run 清理；确认旧版本退出后才做 contract。
+4. 首次升级 full 模式时，显式执行 `route-mind bootstrap -conf operator.yaml`；运行角色 DML 足够，不需要 DDL。相同导入幂等，冲突拒绝，不恢复已撤销 Key。
+5. 启动业务副本，仅注入运行凭据；只读 CheckSchema/CheckManagedSchema 和 bootstrap 状态通过才就绪。
+6. 观察错误、延迟、锁等待及独立明细保留清理；确认旧版本退出后才做 contract。资源/Redis 协议变更另按[排空与 epoch 安装流程](managed-gateway.md)。
 
 ```sh
 make migration-verify BASE_REF=HEAD

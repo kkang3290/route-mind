@@ -78,19 +78,20 @@ func (c *Client) Generate(ctx context.Context, r llm.Request) (llm.Response, err
 	if e := r.Validate(); e != nil {
 		return llm.Response{}, e
 	}
-	body, cleanup, e := c.post(ctx, r, false)
+	result, e := c.post(ctx, r, false)
 	if e != nil {
-		return llm.Response{}, e
+		return llm.Response{UpstreamRequestID: result.requestID}, e
 	}
-	defer cleanup()
-	data, e := io.ReadAll(io.LimitReader(body, (2<<20)+1))
+	defer result.cleanup()
+	data, e := io.ReadAll(io.LimitReader(result.body, (2<<20)+1))
 	if e != nil {
-		return llm.Response{}, c.readError(ctx, e)
+		return llm.Response{UpstreamRequestID: result.requestID}, c.readError(ctx, e)
 	}
 	if len(data) > 2<<20 {
-		return llm.Response{}, llm.ProtocolError("response body exceeds limit")
+		return llm.Response{UpstreamRequestID: result.requestID}, llm.ProtocolError("response body exceeds limit")
 	}
 	out, e := protocol.DecodeResponse(c.format, data)
+	out.UpstreamRequestID = result.requestID
 	if e == nil {
 		e = llm.ValidateResponse(r, out)
 	}
@@ -103,12 +104,13 @@ func (c *Client) Stream(ctx context.Context, r llm.Request, sink llm.Sink) (llm.
 	if sink == nil {
 		return llm.Response{}, llm.Invalid("stream sink required")
 	}
-	body, cleanup, e := c.post(ctx, r, true)
+	result, e := c.post(ctx, r, true)
 	if e != nil {
-		return llm.Response{}, e
+		return llm.Response{UpstreamRequestID: result.requestID}, e
 	}
-	defer cleanup()
-	out, e := protocol.DecodeStream(c.format, io.LimitReader(body, 2<<20), sink)
+	defer result.cleanup()
+	out, e := protocol.DecodeStream(c.format, io.LimitReader(result.body, 2<<20), sink)
+	out.UpstreamRequestID = result.requestID
 	if e == nil {
 		e = llm.ValidateResponse(r, out)
 	}
@@ -117,22 +119,40 @@ func (c *Client) Stream(ctx context.Context, r llm.Request, sink llm.Sink) (llm.
 	}
 	return out, e
 }
-func (c *Client) post(parent context.Context, r llm.Request, stream bool) (io.ReadCloser, func(), error) {
+
+// upstreamResponse keeps safe correlation metadata available on both success
+// and failure without hiding it in error wrappers or reader implementations.
+type upstreamResponse struct {
+	body      io.ReadCloser
+	requestID string
+	cleanup   func()
+}
+
+func (c *Client) post(parent context.Context, r llm.Request, stream bool) (upstreamResponse, error) {
 	data, e := protocol.EncodeRequest(c.format, r, stream)
 	if e != nil {
-		return nil, nil, e
+		return upstreamResponse{}, e
 	}
-	ctx, cancel := context.WithCancel(parent)
 	path := "/chat/completions"
 	if c.format == "anthropic" {
 		path = "/messages"
 	}
+	return c.postJSON(parent, path, data, stream)
+}
+
+// postJSON keeps redirects, credentials, deadlines, status classification and
+// bounded idle reads identical for chat and embeddings.
+func (c *Client) postJSON(parent context.Context, path string, data []byte, stream bool) (upstreamResponse, error) {
+	ctx, cancel := context.WithCancel(parent)
 	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.options.BaseURL+path, bytes.NewReader(data))
 	if e != nil {
 		cancel()
-		return nil, nil, llm.Invalid("invalid provider request")
+		return upstreamResponse{}, llm.Invalid("invalid provider request")
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if trace := llm.TraceParent(parent); trace != "" {
+		req.Header.Set("traceparent", trace)
+	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
@@ -146,12 +166,17 @@ func (c *Client) post(parent context.Context, r llm.Request, stream bool) (io.Re
 	if e != nil {
 		cancel()
 		if parent.Err() != nil {
-			return nil, nil, parent.Err()
+			return upstreamResponse{}, parent.Err()
 		}
 		var op *net.OpError
 		retry := errors.As(e, &op) && op.Op == "dial"
-		return nil, nil, &llm.Error{Code: "upstream_unavailable", Message: "upstream connection failed", Status: 502, Retryable: retry, Cause: e}
+		return upstreamResponse{}, &llm.Error{Code: "upstream_unavailable", Message: "upstream connection failed", Status: 502, Retryable: retry, Cause: e}
 	}
+	requestID := safeRequestID(response.Header.Get("x-request-id"))
+	if requestID == "" {
+		requestID = safeRequestID(response.Header.Get("request-id"))
+	}
+	result := upstreamResponse{requestID: requestID}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		response.Body.Close()
 		cancel()
@@ -171,22 +196,35 @@ func (c *Client) post(parent context.Context, r llm.Request, stream bool) (io.Re
 		case 401, 403:
 			code = "upstream_authentication_error"
 		}
-		return nil, nil, &llm.Error{Code: code, Message: "upstream request failed", Status: status, Retryable: retry, RetryAfter: response.Header.Get("Retry-After")}
+		return result, &llm.Error{Code: code, Message: "upstream request failed", Status: status, Retryable: retry, RetryAfter: response.Header.Get("Retry-After")}
 	}
 	if stream && !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
 		response.Body.Close()
 		cancel()
-		return nil, nil, llm.ProtocolError("upstream did not return SSE")
+		return result, llm.ProtocolError("upstream did not return SSE")
 	}
 	timer := time.AfterFunc(c.options.IdleTimeout, cancel)
-	reader := &idleBody{ReadCloser: response.Body, timer: timer, timeout: c.options.IdleTimeout}
-	return reader, func() { timer.Stop(); cancel(); response.Body.Close() }, nil
+	result.body = &idleBody{ReadCloser: response.Body, timer: timer, timeout: c.options.IdleTimeout}
+	result.cleanup = func() { timer.Stop(); cancel(); response.Body.Close() }
+	return result, nil
 }
 func (c *Client) readError(ctx context.Context, e error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return &llm.Error{Code: "upstream_read_error", Message: "upstream response read failed", Status: 502, Cause: e}
+}
+
+func safeRequestID(v string) string {
+	if len(v) > 128 {
+		return ""
+	}
+	for _, r := range v {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-.:", r)) {
+			return ""
+		}
+	}
+	return v
 }
 
 type idleBody struct {

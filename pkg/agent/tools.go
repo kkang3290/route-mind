@@ -1,14 +1,12 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
-	"strings"
 
 	"github.com/kkang3290/route-mind/pkg/llm"
+	"github.com/kkang3290/route-mind/pkg/schema"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -52,79 +50,20 @@ func (r *ToolRegistry) get(name string) (ServerTool, bool) {
 	return t, ok
 }
 
-type denyLoader struct{}
-
-func (denyLoader) Load(string) (any, error) {
-	return nil, errors.New("external schema resources are forbidden")
-}
 func compileSchema(data json.RawMessage) (*jsonschema.Schema, error) {
-	if len(data) > 32768 {
-		return nil, llm.Invalid("tool schema exceeds size limit")
-	}
-	v, e := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	s, e := schema.Compile(data)
 	if e != nil {
-		return nil, llm.Invalid("invalid tool schema JSON")
-	}
-	nodes := 0
-	if !boundedJSON(v, 0, &nodes, true) {
-		return nil, llm.Invalid("tool schema references or complexity are not permitted")
-	}
-	c := jsonschema.NewCompiler()
-	c.UseLoader(denyLoader{})
-	if e = c.AddResource("urn:route-mind:tool", v); e != nil {
-		return nil, llm.Invalid("invalid tool schema")
-	}
-	s, e := c.Compile("urn:route-mind:tool")
-	if e != nil {
-		return nil, llm.Invalid("invalid tool schema")
+		return nil, llm.Invalid("tool schema references, size or complexity are not permitted")
 	}
 	return s, nil
-}
-func boundedJSON(v any, depth int, nodes *int, schema bool) bool {
-	*nodes++
-	if depth > 32 || *nodes > 2048 {
-		return false
-	}
-	switch x := v.(type) {
-	case map[string]any:
-		for k, y := range x {
-			if schema && (k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef") {
-				s, ok := y.(string)
-				if !ok || !strings.HasPrefix(s, "#") {
-					return false
-				}
-			}
-			if !boundedJSON(y, depth+1, nodes, schema) {
-				return false
-			}
-		}
-	case []any:
-		for _, y := range x {
-			if !boundedJSON(y, depth+1, nodes, schema) {
-				return false
-			}
-		}
-	}
-	return true
 }
 func validateArgs(spec ToolSpec, args json.RawMessage) error {
 	s, e := compileSchema(spec.Definition.Parameters)
 	if e != nil {
 		return e
 	}
-	if len(args) > 32768 {
-		return llm.Invalid("tool arguments exceed size limit")
-	}
-	v, e := jsonschema.UnmarshalJSON(bytes.NewReader(args))
-	if e != nil {
-		return llm.Invalid("invalid tool arguments")
-	}
-	nodes := 0
-	if !boundedJSON(v, 0, &nodes, false) {
-		return llm.Invalid("tool arguments exceed complexity limit")
-	}
-	if e = s.Validate(v); e != nil {
-		return llm.Invalid("tool arguments do not match schema")
+	if schema.Validate(s, args) != nil {
+		return llm.Invalid("tool arguments do not match schema or exceed complexity limits")
 	}
 	return nil
 }

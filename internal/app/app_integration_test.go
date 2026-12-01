@@ -4,112 +4,127 @@ package app_test
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kkang3290/route-mind/internal/app"
 	"github.com/kkang3290/route-mind/internal/config"
 	"github.com/kkang3290/route-mind/internal/migration"
 	"github.com/kkang3290/route-mind/internal/testutil"
-	"github.com/kkang3290/route-mind/migrations"
+	"github.com/kkang3290/route-mind/pkg/agent"
 	"github.com/kkang3290/route-mind/pkg/llm"
-	"github.com/kkang3290/route-mind/pkg/llm/protocol"
 )
 
-func TestApplicationRequiresExplicitMigrationAndAssemblesLLMDecider(t *testing.T) {
-	dsn, pool, schema := testutil.Database(t)
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		req, _, e := protocol.DecodeRequest("openai", b)
-		if e != nil {
-			t.Error(e)
-			w.WriteHeader(400)
-			return
-		}
-		text := "assembled answer"
-		if req.Model == "decision-native" {
-			text = `{"action":"respond","model_id":"small","instruction":"Answer the user."}`
-		}
-		out := llm.Response{ID: "test", Model: req.Model, Content: []llm.Block{{Type: "text", Text: text}}, FinishReason: "stop", Usage: llm.Usage{Known: true, InputTokens: 2, OutputTokens: 3}}
-		b, _ = protocol.EncodeResponse("openai", out)
-		_, _ = w.Write(b)
+func runtimeConfig(t *testing.T) (*config.Runtime, *atomic.Int64) {
+	t.Helper()
+	calls := new(atomic.Int64)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"up","model":"native","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`)
 	}))
-	defer up.Close()
-	text := fmt.Sprintf(`server:
-  address: 127.0.0.1:0
-principals:
-  - id: alice
-    key_env: API_KEY
-    allow_agent: true
-providers:
-  - id: mock
-    format: openai
-    base_url: %s
-    key_env: MOCK_KEY
-    allow_http: true
-models:
-  - {id: decision, provider: mock, upstream: decision-native, max_input_bytes: 262144, max_output_tokens: 4096}
-  - {id: small, provider: mock, upstream: small-native, max_input_bytes: 262144, max_output_tokens: 4096, stream: true}
-agent:
-  decision_model: decision
-  models: [small]
-  providers: [mock]
-database:
-  schema: %s
-  allow_insecure: true
-`, up.URL, schema)
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if e := os.WriteFile(path, []byte(text), 0600); e != nil {
-		t.Fatal(e)
-	}
-	cfg, e := config.Load(path, func(name string) string {
-		switch name {
-		case "DATABASE_URL":
-			return dsn
-		case "API_KEY":
-			return "test-api-key"
-		case "MOCK_KEY":
-			return "test-mock-key"
-		}
-		return ""
-	})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if runtime, e := app.Open(context.Background(), cfg, nil); e == nil {
-		runtime.Close()
-		t.Fatal("application silently initialized schema")
-	}
-	var exists bool
-	if e = pool.QueryRow(context.Background(), "SELECT to_regclass($1) IS NOT NULL", schema+".schema_migrations").Scan(&exists); e != nil || exists {
-		t.Fatalf("read-only startup created metadata: %v %v", exists, e)
-	}
-	m, e := migration.Open(context.Background(), dsn, migration.Options{Schema: schema, Source: migrations.Files})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = m.Up(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	m.Close()
-	runtime, e := app.Open(context.Background(), cfg, nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer runtime.Close()
-	r := httptest.NewRequest("POST", "/v1/agent/runs", strings.NewReader(`{"input":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`))
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", "Bearer test-api-key")
-	r.Header.Set("Idempotency-Key", "assemble")
+	t.Cleanup(mock.Close)
+	models := []llm.Model{{ID: "small", Provider: "p", Upstream: "native", MaxInputBytes: 262144, MaxOutputTokens: 4096, Stream: true}}
+	c, _ := llm.NewCatalog(models)
+	return &config.Runtime{Catalog: c, Keys: map[string]string{"alice": "inference-test"}, ProviderKeys: map[string]string{"p": "provider-test"}, Config: config.Config{App: config.App{Mode: "full"}, Server: config.Server{Address: "127.0.0.1:0", RatePerMinute: 10000, Burst: 100}, Models: models, Providers: []config.Provider{{ID: "p", Format: "openai", BaseURL: mock.URL + "/v1", KeyEnv: "PROVIDER_KEY", AllowHTTP: true}}, Principals: []config.Principal{{ID: "alice", Models: []string{"small"}, Providers: []string{"p"}, AllowAgent: true}}, Agent: config.Agent{DecisionModel: "small", Models: []string{"small"}, Providers: []string{"p"}, Limits: agent.DefaultLimits()}, Gateway: config.Gateway{MaxConcurrent: 4, ProviderConcurrent: 2, CircuitCooldownSeconds: 15}, Database: config.Database{MaxConnections: 8, MaxRuns: 64, MaxRunsPerPrincipal: 16}}}, calls
+}
+func infer(t *testing.T, r *app.Runtime, model string) int {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}],"max_tokens":32}`))
+	req.Header.Set("Authorization", "Bearer inference-test")
+	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	runtime.HTTP.ServeHTTP(w, r)
-	if w.Code != 201 || !strings.Contains(w.Body.String(), "assembled answer") || !strings.Contains(w.Body.String(), `"calls":2`) {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body)
+	r.HTTP.ServeHTTP(w, req)
+	return w.Code
+}
+func TestFullStartupRequiresBootstrapAndNeverResurrectsRevokedKey(t *testing.T) {
+	ctx := context.Background()
+	dsn, pool, schema := testutil.Database(t)
+	m, e := migration.Open(ctx, dsn, migration.Options{Schema: schema})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer m.Close()
+	if e = m.Up(ctx); e != nil {
+		t.Fatal(e)
+	}
+	cfg, calls := runtimeConfig(t)
+	cfg.DatabaseURL = dsn
+	cfg.Config.Database.Schema = schema
+	cfg.Config.Admin = config.Admin{Enabled: true, Origin: "https://admin.example", SessionSeconds: 28800, IdleSeconds: 1800}
+	cfg.AdminSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if r, e := app.Open(ctx, cfg, nil); e == nil {
+		r.Close()
+		t.Fatal("full mode started without explicit bootstrap")
+	}
+	if e = app.Bootstrap(ctx, cfg); e != nil {
+		t.Fatal(e)
+	}
+	r, e := app.Open(ctx, cfg, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	var applied int64
+	if e = pool.QueryRow(ctx, "SELECT applied_revision FROM "+schema+".gateway_instances WHERE heartbeat_at>clock_timestamp()-interval '10 seconds'").Scan(&applied); e != nil || applied <= 0 {
+		t.Fatalf("instance applied state missing: revision=%d error=%v", applied, e)
+	}
+	uiRequest := httptest.NewRequest("GET", "https://admin.example/admin/models", nil)
+	uiRequest.Header.Set("Accept", "text/html")
+	uiResponse := httptest.NewRecorder()
+	r.HTTP.ServeHTTP(uiResponse, uiRequest)
+	if uiResponse.Code != 200 && !(uiResponse.Code == 503 && strings.Contains(uiResponse.Body.String(), "console_not_built")) {
+		t.Fatalf("console route requires inference auth or is absent: %d %s", uiResponse.Code, uiResponse.Body.String())
+	}
+	login := httptest.NewRequest("POST", "https://admin.example/admin/api/v1/auth/login", strings.NewReader(`{"credential":"`+cfg.AdminSecret+`"}`))
+	login.Header.Set("Origin", "https://admin.example")
+	login.Header.Set("Content-Type", "application/json")
+	logged := httptest.NewRecorder()
+	r.HTTP.ServeHTTP(logged, login)
+	if logged.Code != 200 || len(logged.Result().Cookies()) != 1 {
+		t.Fatalf("admin not mounted: %d %s", logged.Code, logged.Body.String())
+	}
+	cookieRequest := httptest.NewRequest("GET", "https://admin.example/v1/models", nil)
+	cookieRequest.AddCookie(logged.Result().Cookies()[0])
+	cookieOnly := httptest.NewRecorder()
+	r.HTTP.ServeHTTP(cookieOnly, cookieRequest)
+	if cookieOnly.Code != 401 {
+		t.Fatal("admin session authenticated inference")
+	}
+	if status := infer(t, r, "small"); status != 200 {
+		t.Fatalf("managed inference status %d", status)
+	}
+	var attempts int
+	if e = pool.QueryRow(ctx, "SELECT count(*) FROM "+schema+".gateway_attempts WHERE state='settled'").Scan(&attempts); e != nil || attempts != 1 {
+		t.Fatalf("runtime bypassed ledger: attempts %d err %v", attempts, e)
+	}
+	if _, e = pool.Exec(ctx, "UPDATE "+schema+".gateway_keys SET enabled=false,revision=revision+1"); e != nil {
+		t.Fatal(e)
+	}
+	if e = app.Bootstrap(ctx, cfg); e != nil {
+		t.Fatal(e)
+	}
+	if status := infer(t, r, "small"); status != 401 || calls.Load() != 1 {
+		t.Fatalf("bootstrap resurrected credential: %d calls %d", status, calls.Load())
+	}
+}
+func TestGatewayRuntimeDoesNotRequirePostgresAndDisablesAuto(t *testing.T) {
+	cfg, calls := runtimeConfig(t)
+	cfg.Config.App.Mode = "gateway"
+	cfg.DatabaseURL = ""
+	r, e := app.Open(context.Background(), cfg, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	if status := infer(t, r, "small"); status != 200 {
+		t.Fatalf("static status %d", status)
+	}
+	if status := infer(t, r, "auto"); status != 501 || calls.Load() != 1 {
+		t.Fatalf("gateway enabled agent: status %d calls %d", status, calls.Load())
 	}
 }

@@ -42,8 +42,17 @@ func TestFreshUpRepeatedUpAndDownUp(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+	if e = migration.CheckManagedSchema(ctx, pool, schema); e != nil {
+		t.Fatal(e)
+	}
 	if e = runner.Down(ctx, 1); e != nil {
 		t.Fatal(e)
+	}
+	if e = migration.CheckManagedSchema(ctx, pool, schema); e == nil {
+		t.Fatal("managed runtime accepted a database at the legacy-only version")
+	}
+	if e = migration.CheckSchema(ctx, pool, schema); e != nil {
+		t.Fatalf("legacy run schema was broken by control-plane rollback: %v", e)
 	}
 	if e = runner.Up(ctx); e != nil {
 		t.Fatal(e)

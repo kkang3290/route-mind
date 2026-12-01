@@ -1,4 +1,16 @@
 # Offline demonstration; ONLY local deterministic mock calls, no paid LLM calls.
+# Full mode startup: migrate -> explicit DML grants -> bootstrap -> serve.
+app:
+  mode: full
+# Enable locally with an independent random ROUTE_MIND_ADMIN_KEY (>=32 chars):
+# admin:
+#   enabled: true
+#   origin: http://127.0.0.1:8000
+#   key_env: ROUTE_MIND_ADMIN_KEY
+#   allow_insecure_local: true
+retention:
+  detail_days: 30
+  audit_days: 90
 # Optional shared quotas: configs/redis.example.yaml; docs/multi-instance.md.
 coordination:
   mode: local

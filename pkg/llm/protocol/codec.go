@@ -28,20 +28,22 @@ type oaCall struct {
 	Function function `json:"function"`
 }
 type oaMessage struct {
+	Refusal    string          `json:"refusal,omitempty"`
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
 	ToolCalls  []oaCall        `json:"tool_calls,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 }
 type oaRequest struct {
-	Model               string          `json:"model"`
-	Messages            []oaMessage     `json:"messages"`
-	MaxTokens           int             `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
-	Temperature         *float64        `json:"temperature,omitempty"`
-	TopP                *float64        `json:"top_p,omitempty"`
-	Stop                json.RawMessage `json:"stop,omitempty"`
-	Stream              bool            `json:"stream,omitempty"`
+	ResponseFormat      *llm.ResponseFormat `json:"response_format,omitempty"`
+	Model               string              `json:"model"`
+	Messages            []oaMessage         `json:"messages"`
+	MaxTokens           int                 `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64            `json:"temperature,omitempty"`
+	TopP                *float64            `json:"top_p,omitempty"`
+	Stop                json.RawMessage     `json:"stop,omitempty"`
+	Stream              bool                `json:"stream,omitempty"`
 	Tools               []struct {
 		Type     string   `json:"type"`
 		Function function `json:"function"`
@@ -110,6 +112,10 @@ func DecodeRequest(format string, data []byte) (llm.Request, Options, error) {
 			return r, o, llm.Invalid("specify only one output limit")
 		}
 		r.Model = v.Model
+		r.ResponseFormat = v.ResponseFormat
+		if v.Stream && r.ResponseFormat != nil && r.ResponseFormat.Type != "text" {
+			return r, o, llm.Invalid("structured output requires non-streaming delivery")
+		}
 		r.MaxTokens = v.MaxTokens
 		if v.MaxCompletionTokens != 0 {
 			r.MaxTokens = v.MaxCompletionTokens
@@ -307,7 +313,16 @@ func anthBlocks(data []byte) ([]llm.Block, error) {
 	return out, nil
 }
 func EncodeRequest(format string, r llm.Request, stream bool) ([]byte, error) {
+	if e := r.ResponseFormat.Validate(); e != nil {
+		return nil, e
+	}
+	if r.ResponseFormat != nil && r.ResponseFormat.Type != "text" && (format != "openai" || stream) {
+		return nil, llm.Invalid("requested output format cannot be mapped by this adapter")
+	}
 	m := map[string]any{"model": r.Model, "max_tokens": r.MaxTokens, "stream": stream}
+	if format == "openai" && r.ResponseFormat != nil {
+		m["response_format"] = r.ResponseFormat
+	}
 	if r.Temperature != nil {
 		m["temperature"] = r.Temperature
 	}
@@ -456,6 +471,12 @@ func DecodeResponse(format string, data []byte) (llm.Response, error) {
 		out.Model = v.Model
 		out.FinishReason = v.Choices[0].Finish
 		m := v.Choices[0].Message
+		if v.Usage != nil && v.Usage.Input >= 0 && v.Usage.Output >= 0 && v.Usage.Input <= 1<<40 && v.Usage.Output <= 1<<40 {
+			out.Usage = llm.Usage{InputTokens: v.Usage.Input, OutputTokens: v.Usage.Output, Known: true}
+		}
+		if m.Refusal != "" {
+			return out, llm.Failure("model_refusal", "model refused to produce the requested output", 502)
+		}
 		blocks, e := textBlocks(m.Content)
 		if e != nil {
 			return out, llm.ProtocolError("invalid assistant content")

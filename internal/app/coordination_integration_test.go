@@ -56,6 +56,9 @@ func runtimePair(t *testing.T) (string, string, func()) {
 	for i := range runtime.Config.Providers {
 		runtime.Config.Providers[i].BaseURL = mock.URL + "/v1"
 	}
+	if err = app.Bootstrap(context.Background(), runtime); err != nil {
+		t.Fatal(err)
+	}
 	launch := func() string {
 		rt, err := app.Open(context.Background(), runtime, nil)
 		if err != nil {

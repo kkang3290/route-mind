@@ -1,4 +1,16 @@
 # Replace upstream IDs and set all referenced secrets before use.
+# Migrate -> grant -> bootstrap -> serve. Never bootstrap over live policy.
+app:
+  mode: full
+retention:
+  detail_days: 30
+  audit_days: 90
+# Enable only behind your verified TLS reverse proxy:
+# admin:
+#   enabled: true
+#   origin: https://gateway.example.com
+#   key_env: ROUTE_MIND_ADMIN_KEY
+#   allow_insecure_local: false
 # A production reverse proxy must terminate TLS; never publish this port directly.
 server:
   address: 0.0.0.0:8000

@@ -12,3 +12,8 @@ coverage.out
 *.log
 .DS_Store
 .claude/
+web/node_modules/
+web/playwright-report/
+web/test-results/
+web/*.tsbuildinfo
+internal/webui/dist/

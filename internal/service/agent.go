@@ -26,17 +26,18 @@ type toolBinding struct {
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 type createRunRequest struct {
-	Input            []llm.Message  `json:"input"`
-	Tools            []toolBinding  `json:"tools,omitempty"`
-	ToolChoice       llm.ToolChoice `json:"tool_choice,omitempty"`
-	MaxTokens        int            `json:"max_tokens,omitempty"`
-	Temperature      *float64       `json:"temperature,omitempty"`
-	TopP             *float64       `json:"top_p,omitempty"`
-	Stop             []string       `json:"stop,omitempty"`
-	AllowedModels    []string       `json:"allowed_models,omitempty"`
-	AllowedProviders []string       `json:"allowed_providers,omitempty"`
-	Limits           map[string]int `json:"limits,omitempty"`
-	Stream           bool           `json:"stream,omitempty"`
+	ResponseFormat   *llm.ResponseFormat `json:"response_format,omitempty"`
+	Input            []llm.Message       `json:"input"`
+	Tools            []toolBinding       `json:"tools,omitempty"`
+	ToolChoice       llm.ToolChoice      `json:"tool_choice,omitempty"`
+	MaxTokens        int                 `json:"max_tokens,omitempty"`
+	Temperature      *float64            `json:"temperature,omitempty"`
+	TopP             *float64            `json:"top_p,omitempty"`
+	Stop             []string            `json:"stop,omitempty"`
+	AllowedModels    []string            `json:"allowed_models,omitempty"`
+	AllowedProviders []string            `json:"allowed_providers,omitempty"`
+	Limits           map[string]int      `json:"limits,omitempty"`
+	Stream           bool                `json:"stream,omitempty"`
 }
 type resumeRequest struct {
 	Revision int64              `json:"revision"`
@@ -74,8 +75,8 @@ func limitOverrides(base agent.Limits, changes map[string]int) (agent.Limits, er
 	_ = json.Unmarshal(b, &base)
 	return base, nil
 }
-func (h *Handler) storeReady(w http.ResponseWriter) bool {
-	if h.app.Store == nil {
+func (h *Handler) storeReady(w http.ResponseWriter, r *http.Request) bool {
+	if h.application(r).Store == nil {
 		writeError(w, "openai", llm.Failure("storage_unavailable", "durable run storage is unavailable", 503))
 		return false
 	}
@@ -89,7 +90,7 @@ func idempotency(r *http.Request, b []byte) (string, string, error) {
 	return key, fmt.Sprintf("%x", sha256.Sum256(b)), nil
 }
 func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
-	if !method(w, r, "POST") || !h.storeReady(w) {
+	if !method(w, r, "POST") || !h.storeReady(w, r) {
 		return
 	}
 	b, e := readBody(w, r, h.options.Server.MaxBodyBytes)
@@ -108,7 +109,7 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.Context().Value(principalKey{}).(config.Principal)
-	limits, e := limitOverrides(h.app.Policy.Limits, in.Limits)
+	limits, e := limitOverrides(h.application(r).Policy.Limits, in.Limits)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
@@ -121,7 +122,7 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 				writeError(w, "openai", llm.Failure("permission_denied", "server tool is not permitted", 403))
 				return
 			}
-			spec, ok := h.app.Tools.Spec(binding.Name)
+			spec, ok := h.application(r).Tools.Spec(binding.Name)
 			if !ok || len(binding.Parameters) > 0 || binding.Description != "" || (binding.Version != "" && binding.Version != spec.Version) {
 				writeError(w, "openai", llm.Invalid("server tool must reference the current registered contract without overrides"))
 				return
@@ -138,13 +139,18 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	input := llm.Request{Model: "auto", Messages: in.Input, ToolChoice: in.ToolChoice, MaxTokens: in.MaxTokens, Temperature: in.Temperature, TopP: in.TopP, Stop: in.Stop}
-	run, e := h.app.NewRun(p, input, specs, in.AllowedModels, in.AllowedProviders, limits, false)
+	input := llm.Request{ResponseFormat: in.ResponseFormat, Model: "auto", Messages: in.Input, ToolChoice: in.ToolChoice, MaxTokens: in.MaxTokens, Temperature: in.Temperature, TopP: in.TopP, Stop: in.Stop}
+	run, e := h.application(r).NewRun(p, input, specs, in.AllowedModels, in.AllowedProviders, limits, false)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
 	}
-	run, duplicate, e := h.app.Store.Create(r.Context(), run, key, digest)
+	r, e = h.beginInference(r, "auto", in.Stream, run.ID)
+	if e != nil {
+		writeError(w, "openai", e)
+		return
+	}
+	run, duplicate, e := h.application(r).Store.Create(r.Context(), run, key, digest)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
@@ -152,7 +158,7 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 	h.advanceRun(w, r, run, duplicate, in.Stream, 201)
 }
 func (h *Handler) runResource(w http.ResponseWriter, r *http.Request) {
-	if !h.storeReady(w) {
+	if !h.storeReady(w, r) {
 		return
 	}
 	tail := strings.TrimPrefix(r.URL.Path, "/v1/agent/runs/")
@@ -170,12 +176,14 @@ func (h *Handler) runResource(w http.ResponseWriter, r *http.Request) {
 		if !method(w, r, "GET") {
 			return
 		}
-		run, e := h.app.Store.Get(r.Context(), p.ID, id)
+		run, e := h.application(r).Store.Get(r.Context(), p.ID, id)
 		if e != nil {
 			writeError(w, "openai", e)
 			return
 		}
-		writeJSON(w, 200, run.Snapshot())
+		if err := writeJSON(w, 200, run.Snapshot()); err != nil {
+			h.streamFailed(w, r, err)
+		}
 		return
 	}
 	if !method(w, r, "POST") {
@@ -200,16 +208,21 @@ func (h *Handler) runResource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "openai", llm.Invalid("positive run revision is required"))
 		return
 	}
-	existing, e := h.app.Store.Get(r.Context(), p.ID, id)
+	existing, e := h.application(r).Store.Get(r.Context(), p.ID, id)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
 	}
-	if e = h.app.Revalidate(p, existing); e != nil {
+	if e = h.application(r).Revalidate(p, existing); e != nil {
 		writeError(w, "openai", e)
 		return
 	}
-	run, duplicate, e := h.app.Store.Resume(r.Context(), p.ID, id, in.Revision, key, digest, in.Results)
+	r, e = h.beginInference(r, "auto", in.Stream, id)
+	if e != nil {
+		writeError(w, "openai", e)
+		return
+	}
+	run, duplicate, e := h.application(r).Store.Resume(r.Context(), p.ID, id, in.Revision, key, digest, in.Results)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
@@ -219,11 +232,17 @@ func (h *Handler) runResource(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.Run, duplicate, stream bool, status int) {
 	w.Header().Set("Location", "/v1/agent/runs/"+run.ID)
 	if duplicate {
+		if e := h.endInference(r, nil); e != nil {
+			writeError(w, "openai", e)
+			return
+		}
 		if stream {
 			writeError(w, "openai", llm.Failure("conflict", "stream replay is not supported; query the run Location", 409))
 			return
 		}
-		writeJSON(w, 200, run.Snapshot())
+		if err := writeJSON(w, 200, run.Snapshot()); err != nil {
+			h.streamFailed(w, r, err)
+		}
 		return
 	}
 	lazy := &streamWriter{w: w, seconds: h.options.Server.WriteSeconds, at: time.Now()}
@@ -248,10 +267,12 @@ func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.
 			}
 		}
 	}
-	err := h.app.Engine.Advance(r.Context(), run, sink, func(ctx context.Context, r *agent.Run) error { return h.app.Store.Save(ctx, r) })
+	a := h.application(r)
+	err := a.Engine.Advance(r.Context(), run, sink, func(ctx context.Context, saved *agent.Run) error { return a.Store.Save(ctx, saved) })
 	if err == nil {
 		err = llm.ContextError(r.Context())
 	}
+	err = h.endInference(r, err)
 	if err != nil {
 		if lazy.started {
 			h.streamFailed(w, r, err)
@@ -263,7 +284,9 @@ func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.
 		return
 	}
 	if !stream {
-		writeJSON(w, status, run.Snapshot())
+		if err := writeJSON(w, status, run.Snapshot()); err != nil {
+			h.streamFailed(w, r, err)
+		}
 		return
 	}
 	event := "run.completed"
@@ -274,5 +297,7 @@ func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.
 		event = "run.incomplete"
 	}
 	data, _ := json.Marshal(map[string]any{"type": event, "run": run.Snapshot()})
-	_, _ = fmt.Fprintf(lazy, "event: %s\ndata: %s\n\n", event, data)
+	if _, err := fmt.Fprintf(lazy, "event: %s\ndata: %s\n\n", event, data); err != nil {
+		h.streamFailed(w, r, err)
+	}
 }

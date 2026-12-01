@@ -57,7 +57,7 @@ services:
     build: {context: ., target: runtime}
     ports: ["127.0.0.1:8000:8000"]
     volumes: ["./configs/providers.example.yaml:/app/config.yaml:ro"]
-    environment:
+    environment: &gateway-environment
       APP_ENV: development
       # Edit the mounted YAML to allow insecure DEVELOPMENT DB transport, or
       # configure verified PostgreSQL TLS. The example fails closed by default.
@@ -65,6 +65,15 @@ services:
       GATEWAY_API_KEY: ${GATEWAY_API_KEY:?set GATEWAY_API_KEY}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ROUTE_MIND_ADMIN_KEY: ${ROUTE_MIND_ADMIN_KEY:-}
+    depends_on:
+      postgres: {condition: service_healthy}
+  bootstrap:
+    profiles: [ops]
+    build: {context: ., target: runtime}
+    volumes: ["./configs/providers.example.yaml:/app/config.yaml:ro"]
+    environment: *gateway-environment
+    command: [bootstrap, -conf, /app/config.yaml]
     depends_on:
       postgres: {condition: service_healthy}
 volumes:

@@ -37,15 +37,16 @@ type ToolChoice struct {
 	Name string `json:"name,omitempty"`
 }
 type Request struct {
-	Model       string     `json:"model"`
-	Messages    []Message  `json:"messages"`
-	Tools       []Tool     `json:"tools,omitempty"`
-	ToolChoice  ToolChoice `json:"tool_choice,omitempty"`
-	MaxTokens   int        `json:"max_tokens"`
-	Temperature *float64   `json:"temperature,omitempty"`
-	TopP        *float64   `json:"top_p,omitempty"`
-	Stop        []string   `json:"stop,omitempty"`
-	Purpose     string     `json:"-"`
+	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
+	Model          string          `json:"model"`
+	Messages       []Message       `json:"messages"`
+	Tools          []Tool          `json:"tools,omitempty"`
+	ToolChoice     ToolChoice      `json:"tool_choice,omitempty"`
+	MaxTokens      int             `json:"max_tokens"`
+	Temperature    *float64        `json:"temperature,omitempty"`
+	TopP           *float64        `json:"top_p,omitempty"`
+	Stop           []string        `json:"stop,omitempty"`
+	Purpose        string          `json:"-"`
 }
 type Usage struct {
 	InputTokens  int64 `json:"input_tokens"`
@@ -60,11 +61,12 @@ func (u *Usage) Add(v Usage) {
 }
 
 type Response struct {
-	ID           string  `json:"id"`
-	Model        string  `json:"model"`
-	Content      []Block `json:"content"`
-	FinishReason string  `json:"finish_reason"`
-	Usage        Usage   `json:"usage"`
+	UpstreamRequestID string  `json:"-"`
+	ID                string  `json:"id"`
+	Model             string  `json:"model"`
+	Content           []Block `json:"content"`
+	FinishReason      string  `json:"finish_reason"`
+	Usage             Usage   `json:"usage"`
 }
 
 func (r Response) Text() string {
@@ -130,12 +132,16 @@ func AsError(err error) *Error {
 }
 func (r Request) InputBytes() int {
 	b, _ := json.Marshal(struct {
-		Messages []Message
-		Tools    []Tool
-	}{r.Messages, r.Tools})
+		Messages       []Message
+		Tools          []Tool
+		ResponseFormat *ResponseFormat `json:",omitempty"`
+	}{r.Messages, r.Tools, r.ResponseFormat})
 	return len(b)
 }
 func (r Request) Validate() error {
+	if e := r.ResponseFormat.Validate(); e != nil {
+		return e
+	}
 	if r.Model == "" || r.Model == "auto" {
 		return Invalid("a concrete registered model is required")
 	}
@@ -240,16 +246,19 @@ func (r Request) Validate() error {
 }
 
 type Model struct {
-	ID              string `json:"id" yaml:"id"`
-	Provider        string `json:"provider" yaml:"provider"`
-	Upstream        string `json:"upstream" yaml:"upstream"`
-	MaxInputBytes   int    `json:"max_input_bytes" yaml:"max_input_bytes"`
-	MaxOutputTokens int    `json:"max_output_tokens" yaml:"max_output_tokens"`
-	Stream          bool   `json:"stream" yaml:"stream"`
-	Tools           bool   `json:"tools" yaml:"tools"`
-	ForcedTools     bool   `json:"forced_tools" yaml:"forced_tools"`
-	CostRank        int    `json:"cost_rank" yaml:"cost_rank"`
-	QualityTier     int    `json:"quality_tier" yaml:"quality_tier"`
+	Deployments     []Deployment `json:"deployments,omitempty" yaml:"deployments,omitempty"`
+	Kind            string       `json:"kind,omitempty" yaml:"kind,omitempty"`
+	Fallbacks       []string     `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
+	ID              string       `json:"id" yaml:"id"`
+	Provider        string       `json:"provider" yaml:"provider"`
+	Upstream        string       `json:"upstream" yaml:"upstream"`
+	MaxInputBytes   int          `json:"max_input_bytes" yaml:"max_input_bytes"`
+	MaxOutputTokens int          `json:"max_output_tokens" yaml:"max_output_tokens"`
+	Stream          bool         `json:"stream" yaml:"stream"`
+	Tools           bool         `json:"tools" yaml:"tools"`
+	ForcedTools     bool         `json:"forced_tools" yaml:"forced_tools"`
+	CostRank        int          `json:"cost_rank" yaml:"cost_rank"`
+	QualityTier     int          `json:"quality_tier" yaml:"quality_tier"`
 }
 type Catalog struct {
 	models []Model
@@ -259,8 +268,10 @@ type Catalog struct {
 func NewCatalog(models []Model) (*Catalog, error) {
 	c := &Catalog{byID: map[string]Model{}}
 	for _, m := range models {
-		if m.ID == "" || m.ID == "auto" || m.Provider == "" || m.Upstream == "" || m.MaxInputBytes <= 0 || m.MaxOutputTokens <= 0 {
-			return nil, Invalid("invalid model configuration")
+		var err error
+		m, err = normalizeModel(m)
+		if err != nil {
+			return nil, err
 		}
 		if _, ok := c.byID[m.ID]; ok {
 			return nil, Invalid("duplicate model alias")
@@ -271,10 +282,39 @@ func NewCatalog(models []Model) (*Catalog, error) {
 	if len(models) == 0 {
 		return nil, Invalid("at least one model is required")
 	}
+	for _, model := range c.models {
+		if len(c.fallbackModels(model.ID)) > 5 {
+			return nil, Invalid("at most four distinct fallback aliases are supported")
+		}
+		var visit func(string, map[string]bool, int) error
+		visit = func(id string, path map[string]bool, depth int) error {
+			target, ok := c.byID[id]
+			if !ok || target.Kind != model.Kind || path[id] || depth > 4 || len(target.Fallbacks) > 4 {
+				return Invalid("fallbacks must be a bounded, same-kind, acyclic model graph")
+			}
+			path[id] = true
+			defer delete(path, id)
+			for _, next := range target.Fallbacks {
+				if err := visit(next, path, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := visit(model.ID, map[string]bool{}, 0); err != nil {
+			return nil, err
+		}
+	}
 	return c, nil
 }
-func (c *Catalog) Models() []Model             { return append([]Model(nil), c.models...) }
-func (c *Catalog) Get(id string) (Model, bool) { m, ok := c.byID[id]; return m, ok }
+func (c *Catalog) Models() []Model {
+	out := make([]Model, len(c.models))
+	for i, m := range c.models {
+		out[i] = cloneModel(m)
+	}
+	return out
+}
+func (c *Catalog) Get(id string) (Model, bool) { m, ok := c.byID[id]; return cloneModel(m), ok }
 func (c *Catalog) Resolve(r Request, stream bool) (Model, error) {
 	if err := r.Validate(); err != nil {
 		return Model{}, err
@@ -282,6 +322,9 @@ func (c *Catalog) Resolve(r Request, stream bool) (Model, error) {
 	m, ok := c.byID[r.Model]
 	if !ok {
 		return Model{}, Failure("model_not_found", "model is not registered", 404)
+	}
+	if m.Kind != "chat" {
+		return Model{}, Invalid("embedding models cannot serve chat requests")
 	}
 	if r.InputBytes() > m.MaxInputBytes || r.MaxTokens > m.MaxOutputTokens {
 		return Model{}, Invalid("model context or output limit exceeded")

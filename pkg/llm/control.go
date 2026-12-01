@@ -56,6 +56,10 @@ type Permit interface {
 // AttemptController atomically authorizes shared provider health and capacity.
 // The gateway retains independent local hard capacity limits. Implementations
 // must return control errors for denials or loss, never retryable model errors.
+type DeploymentController interface {
+	AcquireDeployment(context.Context, Deployment) (Permit, error)
+}
+
 type AttemptController interface {
 	Acquire(context.Context, string) (Permit, error)
 }
