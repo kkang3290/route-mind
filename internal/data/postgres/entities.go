@@ -298,7 +298,10 @@ func (m *Managed) RevokeKey(parent context.Context, id string, revision int64, a
 		if tag.RowsAffected() != 1 {
 			return llm.Failure("conflict", "key not found or revision changed", 409)
 		}
-		return audit(ctx, tx, m.table("gateway_audit"), actor, "keys.revoke", id, map[string]any{"revision": revision + 1})
+		_, e = tx.Exec(ctx, `INSERT INTO `+m.table("gateway_audit")+`(project_id,actor,action,target,data)
+ SELECT p.project_id,$1,'keys.revoke',k.id,jsonb_build_object('revision',k.revision)
+ FROM `+m.table("gateway_keys")+` k JOIN `+m.table("gateway_principals")+` p ON p.id=k.principal_id WHERE k.id=$2`, actor, id)
+		return e
 	})
 }
 func (m *Managed) RotateKey(parent context.Context, id string, revision int64, revokeOld bool, actor string) (cp.KeyCreated, error) {

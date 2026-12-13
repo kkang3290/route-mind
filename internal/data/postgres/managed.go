@@ -19,15 +19,18 @@ type ManagedDB interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 type Managed struct {
-	db        ManagedDB
-	schema    string
-	registry  cp.Registry
-	epoch     string
-	estimator llm.TokenEstimator
+	Analytics    *Warehouse
+	db           ManagedDB
+	schema       string
+	registry     cp.Registry
+	epoch        string
+	estimator    llm.TokenEstimator
+	analysisDays int
 }
 
 type ManagedOptions struct {
-	Estimator llm.TokenEstimator
+	DetailDays int
+	Estimator  llm.TokenEstimator
 }
 
 func NewManaged(db ManagedDB, schema string, registry cp.Registry, epoch string, options ...ManagedOptions) (*Managed, error) {
@@ -40,10 +43,14 @@ func NewManaged(db ManagedDB, schema string, registry cp.Registry, epoch string,
 		return nil, e
 	}
 	var estimator llm.TokenEstimator
+	days := 30
 	if len(options) == 1 {
 		estimator = options[0].Estimator
+		if d := options[0].DetailDays; d > 0 {
+			days = min(days, d)
+		}
 	}
-	return &Managed{db: db, schema: schema, registry: copy, epoch: epoch, estimator: estimator}, nil
+	return &Managed{analysisDays: days, db: db, schema: schema, registry: copy, epoch: epoch, estimator: estimator}, nil
 }
 func (m *Managed) table(name string) string { return pgx.Identifier{m.schema, name}.Sanitize() }
 func (m *Managed) Registry() cp.Registry {
@@ -63,6 +70,8 @@ func managedErr(e error) error {
 	var pe *pgconn.PgError
 	if errors.As(e, &pe) {
 		switch pe.Code {
+		case "RM429":
+			return quotaExhausted()
 		case "23505":
 			return llm.Failure("conflict", "resource already exists or revision changed", 409)
 		case "23503", "23514", "22003":
@@ -264,7 +273,7 @@ func (m *Managed) Authenticate(parent context.Context, key string) (cp.Identity,
 }
 func (m *Managed) identity(ctx context.Context, q rowQuery, value string, byID, lock bool) (cp.Identity, error) {
 	var id cp.Identity
-	var enabled bool
+	var enabled, personal bool
 	var tenant, project, principal, key string
 	var tm, pm, nm, km, tp, pp, np, kp []string
 	var policies [4][]byte
@@ -272,16 +281,41 @@ func (m *Managed) identity(ctx context.Context, q rowQuery, value string, byID, 
 	if byID {
 		where = "k.id=$1"
 	}
-	query := "SELECT t.id,p.id,n.id,k.id,(t.enabled AND p.enabled AND n.enabled AND k.enabled AND (k.expires_at IS NULL OR k.expires_at>clock_timestamp())),t.models,p.models,n.models,k.models,t.providers,p.providers,n.providers,k.providers,t.policy,p.policy,n.policy,k.policy,n.allow_agent,n.server_tools FROM " + m.table("gateway_keys") + " k JOIN " + m.table("gateway_principals") + " n ON n.id=k.principal_id JOIN " + m.table("gateway_projects") + " p ON p.id=n.project_id JOIN " + m.table("gateway_tenants") + " t ON t.id=p.tenant_id WHERE " + where
+	query := "SELECT t.id,p.id,n.id,k.id,(t.enabled AND p.enabled AND n.enabled AND k.enabled AND (k.expires_at IS NULL OR k.expires_at>clock_timestamp())),t.models,p.models,n.models,k.models,t.providers,p.providers,n.providers,k.providers,t.policy,p.policy,n.policy,k.policy,n.allow_agent,n.server_tools,EXISTS(SELECT FROM " + m.table("gateway_members") + " WHERE principal_id=n.id) FROM " + m.table("gateway_keys") + " k JOIN " + m.table("gateway_principals") + " n ON n.id=k.principal_id JOIN " + m.table("gateway_projects") + " p ON p.id=n.project_id JOIN " + m.table("gateway_tenants") + " t ON t.id=p.tenant_id WHERE " + where
 	if lock {
 		query += " FOR SHARE OF t,p,n,k"
 	}
-	e := q.QueryRow(ctx, query, value).Scan(&tenant, &project, &principal, &key, &enabled, &tm, &pm, &nm, &km, &tp, &pp, &np, &kp, &policies[0], &policies[1], &policies[2], &policies[3], &id.AllowAgent, &id.ServerTools)
+	e := q.QueryRow(ctx, query, value).Scan(&tenant, &project, &principal, &key, &enabled, &tm, &pm, &nm, &km, &tp, &pp, &np, &kp, &policies[0], &policies[1], &policies[2], &policies[3], &id.AllowAgent, &id.ServerTools, &personal)
 	if errors.Is(e, pgx.ErrNoRows) || e == nil && !enabled {
 		return id, llm.Failure("unauthorized", "invalid or inactive API credentials", 401)
 	}
 	if e != nil {
 		return id, managedErr(e)
+	}
+	if personal {
+		var group string
+		var gm, gp []string
+		var allow bool
+		var data []byte
+		sql := "SELECT g.id,g.models,g.providers,g.policy,g.allow_agent FROM " + m.table("gateway_members") + " b JOIN " + m.table("gateway_groups") + " g ON g.id=b.group_id JOIN " + m.table("gateway_users") + " u ON b.user_id=u.id JOIN " + m.table("gateway_bindings") + " a ON a.group_id=g.id JOIN " + m.table("gateway_roles") + " r ON r.id=a.role_id WHERE b.principal_id=$1 AND b.active AND g.project_id=$2 AND g.enabled AND u.enabled AND u.password_hash IS NOT NULL AND 'inference.use'=ANY(r.permissions) LIMIT 1"
+		if lock {
+			sql += " FOR SHARE OF b,g,u,a,r"
+		}
+		e = q.QueryRow(ctx, sql, principal, project).Scan(&group, &gm, &gp, &data, &allow)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return id, llm.Failure("permission_denied", "inactive membership", 403)
+		}
+		if e != nil {
+			return id, managedErr(e)
+		}
+		var policy cp.Policy
+		if e = json.Unmarshal(data, &policy); e != nil {
+			return id, managedErr(e)
+		}
+		id.Scopes = append(id.Scopes, cp.Scope{Kind: "group", ID: group, Policy: policy})
+		id.AllowAgent = id.AllowAgent && allow
+		nm = cp.Intersect(nm, gm)
+		np = cp.Intersect(np, gp)
 	}
 	id.Models = cp.Intersect(nm, tm, pm, km)
 	id.Providers = cp.Intersect(np, tp, pp, kp)

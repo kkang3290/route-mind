@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -20,6 +21,7 @@ import (
 )
 
 type Server struct {
+	LocalConcurrent        int    `yaml:"local_concurrent" json:"-"`
 	Address                string `yaml:"address"`
 	AllowInsecureLocal     bool   `yaml:"allow_insecure_local"`
 	MaxBodyBytes           int    `yaml:"max_body_bytes"`
@@ -61,6 +63,7 @@ type Database struct {
 	MaxRunsPerPrincipal int    `yaml:"max_runs_per_principal"`
 }
 type Gateway struct {
+	LocalConcurrent        int `yaml:"local_concurrent" json:"-"`
 	MaxConcurrent          int `yaml:"max_concurrent"`
 	ProviderConcurrent     int `yaml:"provider_concurrent"`
 	Retries                int `yaml:"retries"`
@@ -69,15 +72,32 @@ type Gateway struct {
 }
 
 type App struct {
+	Role      string `yaml:"role"`
+	Analytics bool   `yaml:"analytics"`
+
 	Mode string `yaml:"mode"`
 }
+
+func (a Admin) ProxyNetworks() ([]netip.Prefix, error) {
+	var nets []netip.Prefix
+	for _, raw := range a.TrustedProxyCIDRs {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || p.Bits() == 0 || p != p.Masked() {
+			return nil, fmt.Errorf("admin.trusted_proxy_cidrs must contain explicit network prefixes")
+		}
+		nets = append(nets, p)
+	}
+	return nets, nil
+}
+
 type Admin struct {
-	Enabled            bool   `yaml:"enabled"`
-	Origin             string `yaml:"origin"`
-	KeyEnv             string `yaml:"key_env"`
-	AllowInsecureLocal bool   `yaml:"allow_insecure_local"`
-	SessionSeconds     int    `yaml:"session_seconds"`
-	IdleSeconds        int    `yaml:"idle_seconds"`
+	TrustedProxyCIDRs  []string `yaml:"trusted_proxy_cidrs"`
+	Enabled            bool     `yaml:"enabled"`
+	Origin             string   `yaml:"origin"`
+	KeyEnv             string   `yaml:"key_env"`
+	AllowInsecureLocal bool     `yaml:"allow_insecure_local"`
+	SessionSeconds     int      `yaml:"session_seconds"`
+	IdleSeconds        int      `yaml:"idle_seconds"`
 }
 type Retention struct {
 	DetailDays int `yaml:"detail_days"`
@@ -97,13 +117,14 @@ type Config struct {
 	Database     Database             `yaml:"database"`
 }
 type Runtime struct {
-	AdminSecret  string `json:"-" yaml:"-"`
-	Config       Config
-	Catalog      *llm.Catalog
-	Keys         map[string]string `json:"-" yaml:"-"`
-	ProviderKeys map[string]string `json:"-" yaml:"-"`
-	RedisURL     string            `json:"-" yaml:"-"`
-	DatabaseURL  string            `json:"-" yaml:"-"`
+	RequestShards []string `yaml:"-" json:"-"`
+	AdminSecret   string   `json:"-" yaml:"-"`
+	Config        Config
+	Catalog       *llm.Catalog
+	Keys          map[string]string `json:"-" yaml:"-"`
+	ProviderKeys  map[string]string `json:"-" yaml:"-"`
+	RedisURL      string            `json:"-" yaml:"-"`
+	DatabaseURL   string            `json:"-" yaml:"-"`
 }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
@@ -162,6 +183,15 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 	if c.App.Mode != "full" && c.App.Mode != "gateway" {
 		return nil, fmt.Errorf("app.mode must be full or gateway")
 	}
+	switch c.App.Role {
+	case "", "all":
+	case "admin", "worker", "inference":
+		if c.App.Mode != "full" {
+			return nil, fmt.Errorf("split roles require full mode")
+		}
+	default:
+		return nil, fmt.Errorf("invalid app.role")
+	}
 	defaultInt(&c.Retention.DetailDays, 30)
 	defaultInt(&c.Retention.AuditDays, 90)
 	if c.Retention.DetailDays < 1 || c.Retention.DetailDays > 3650 || c.Retention.AuditDays < 1 || c.Retention.AuditDays > 3650 {
@@ -186,7 +216,7 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 	defaultInt(&s.PerPrincipalConcurrent, 4)
 	defaultInt(&s.RatePerMinute, 60)
 	defaultInt(&s.Burst, 10)
-	if s.MaxBodyBytes < 1024 || s.MaxBodyBytes > 2<<20 || s.RequestSeconds < 2 || s.RequestSeconds > 3600 || s.WriteSeconds < 1 || s.WriteSeconds > 300 || s.MaxConcurrent < 1 || s.MaxConcurrent > 4096 || s.PerPrincipalConcurrent < 1 || s.PerPrincipalConcurrent > s.MaxConcurrent || s.RatePerMinute < 1 || s.Burst < 1 {
+	if s.MaxBodyBytes < 1024 || s.MaxBodyBytes > 2<<20 || s.RequestSeconds < 2 || s.RequestSeconds > 3600 || s.WriteSeconds < 1 || s.WriteSeconds > 300 || s.MaxConcurrent < 1 || s.MaxConcurrent > 1000000 || s.LocalConcurrent < 0 || s.LocalConcurrent > s.MaxConcurrent || s.PerPrincipalConcurrent < 1 || s.PerPrincipalConcurrent > s.MaxConcurrent || s.RatePerMinute < 1 || s.Burst < 1 {
 		return nil, fmt.Errorf("invalid server resource limits")
 	}
 	catalog, e := llm.NewCatalog(c.Models)
@@ -198,7 +228,7 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 		return nil, err
 	}
 	g := c.Gateway
-	if g.MaxConcurrent < 1 || g.MaxConcurrent > 4096 || g.ProviderConcurrent < 1 || g.ProviderConcurrent > g.MaxConcurrent || g.Retries < 0 || g.Retries > 3 || g.CircuitFailures < 0 || g.CircuitFailures > 1000 || g.CircuitCooldownSeconds < 1 || g.CircuitCooldownSeconds > 300 {
+	if g.MaxConcurrent < 1 || g.MaxConcurrent > 1000000 || g.LocalConcurrent < 0 || g.LocalConcurrent > g.MaxConcurrent || g.ProviderConcurrent < 1 || g.ProviderConcurrent > g.MaxConcurrent || g.Retries < 0 || g.Retries > 3 || g.CircuitFailures < 0 || g.CircuitFailures > 1000 || g.CircuitCooldownSeconds < 1 || g.CircuitCooldownSeconds > 300 {
 		return nil, fmt.Errorf("invalid gateway resource limits")
 	}
 	// Bound refill arithmetic and the amount of state an operator can reserve.
@@ -206,6 +236,27 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 		return nil, fmt.Errorf("server rate limits exceed supported bounds")
 	}
 	if c.Coordination.Mode == "redis" {
+		if s.MaxConcurrent > 4096 && s.LocalConcurrent == 0 || g.MaxConcurrent > 4096 && g.LocalConcurrent == 0 {
+			return nil, fmt.Errorf("large clusters require explicit local_concurrent caps")
+		}
+		if len(c.Coordination.ShardEnvs) > 32 || len(c.Coordination.ShardEnvs)*s.PerPrincipalConcurrent > s.MaxConcurrent {
+			return nil, fmt.Errorf("invalid Redis request shard count")
+		}
+		seenShards := map[string]bool{}
+		for _, key := range c.Coordination.ShardEnvs {
+			if seenShards[key] || len(c.Coordination.Namespace) > 57 {
+				return nil, fmt.Errorf("request shards require distinct environment names and a namespace of at most 57 characters")
+			}
+			seenShards[key] = true
+			u, err := secret(env, key)
+			if err != nil {
+				return nil, err
+			}
+			if err = reliability.ValidateRedisURL(u, c.Coordination.AllowInsecureLocal, env("APP_ENV") == "production"); err != nil {
+				return nil, err
+			}
+			r.RequestShards = append(r.RequestShards, u)
+		}
 		r.RedisURL, e = secret(env, c.Coordination.URLEnv)
 		if e != nil {
 			return nil, e
@@ -213,6 +264,9 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 		if e = reliability.ValidateRedisURL(r.RedisURL, c.Coordination.AllowInsecureLocal, env("APP_ENV") == "production"); e != nil {
 			return nil, e
 		}
+	}
+	if c.Coordination.Mode == "local" && (s.MaxConcurrent > 4096 || g.MaxConcurrent > 4096 || s.LocalConcurrent > 0 || g.LocalConcurrent > 0 || len(c.Coordination.ShardEnvs) > 0) {
+		return nil, fmt.Errorf("distributed capacity requires Redis")
 	}
 	providerIDs := map[string]bool{}
 	providerFormats := map[string]string{}
@@ -378,6 +432,9 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 			return nil, fmt.Errorf("administration requires full mode")
 		}
 		a := &c.Admin
+		if _, err := a.ProxyNetworks(); err != nil {
+			return nil, err
+		}
 		u, err := url.Parse(a.Origin)
 		if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.String() != a.Origin {
 			return nil, fmt.Errorf("admin origin must be an exact canonical origin without a path")

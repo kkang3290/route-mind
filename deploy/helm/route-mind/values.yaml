@@ -1,0 +1,60 @@
+image: route-mind:0.2.0
+existingSecret: route-mind-runtime
+origin: https://gateway.example.com
+# Exact reverse proxy networks that overwrite or append X-Forwarded-For.
+trustedProxyCIDRs: []
+ingress:
+  enabled: false
+  className: nginx
+  host: gateway.example.com
+  tlsSecret: route-mind-tls
+analytics: true
+otelEndpoint: http://otel-collector:4318
+# Requires a custom metrics adapter mapping the route_mind_active_requests gauge.
+customMetrics: false
+roles:
+  inference: {min: 6, max: 20, connections: 16, cpu: 1000m, memory: 1Gi}
+  admin: {min: 2, max: 5, connections: 8, cpu: 500m, memory: 512Mi}
+  worker: {min: 2, max: 4, connections: 6, cpu: 500m, memory: 512Mi}
+config:
+  coordination:
+    mode: redis
+    namespace: route-mind-production-v3
+    url_env: REDIS_URL
+    request_shard_envs: []
+    max_connections: 64
+  server:
+    address: 0.0.0.0:8000
+    max_concurrent: 15000
+    local_concurrent: 3000
+    per_principal_concurrent: 8
+    request_seconds: 180
+    rate_per_minute: 120
+    burst: 15
+  gateway:
+    max_concurrent: 15000
+    local_concurrent: 3000
+    provider_concurrent: 12000
+    retries: 1
+    circuit_failures: 5
+    circuit_cooldown_seconds: 15
+  database:
+    url_env: DATABASE_URL
+    schema: public
+    max_runs: 6000000
+    max_runs_per_principal: 128
+  principals:
+    - {id: application, key_env: GATEWAY_API_KEY, models: [small], providers: [openai], allow_agent: true}
+  providers:
+    - {id: openai, format: openai, base_url: https://api.openai.com/v1, key_env: OPENAI_API_KEY}
+  models:
+    - {id: decision, provider: openai, upstream: REPLACE_DECISION, max_input_bytes: 131072, max_output_tokens: 4096}
+    - {id: small, provider: openai, upstream: REPLACE_MODEL, max_input_bytes: 131072, max_output_tokens: 4096, stream: true, tools: true, forced_tools: true}
+  agent: {decision_model: decision, models: [small], providers: [openai]}
+# Optional, use a separate DDL secret containing PGHOST, PGDATABASE, PGUSER,
+# PGPASSWORD and PGSSLMODE, with a trusted CA available to the client.
+partitions:
+  enabled: false
+  image: postgres:16-alpine
+  existingSecret: route-mind-partitions
+  schedule: "10 1 2 * *"

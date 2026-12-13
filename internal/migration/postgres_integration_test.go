@@ -4,6 +4,7 @@ package migration_test
 
 import (
 	"context"
+	"io/fs"
 	"strings"
 	"sync"
 	"testing"
@@ -16,7 +17,6 @@ import (
 	"github.com/kkang3290/route-mind/internal/testutil"
 	"github.com/kkang3290/route-mind/migrations"
 	"github.com/kkang3290/route-mind/pkg/agent"
-	"io/fs"
 )
 
 func TestFreshUpRepeatedUpAndDownUp(t *testing.T) {
@@ -229,5 +229,41 @@ func TestMigrationRunnersSerialize(t *testing.T) {
 		if e := <-errs; e != nil {
 			t.Fatal(e)
 		}
+	}
+}
+
+func TestUpgradeKeepsAccountingHistoryAndEnforcesGlobalIDs(t *testing.T) {
+	ctx := context.Background()
+	dsn, db, schema := testutil.Database(t)
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	migr, e := migration.Open(ctx, dsn, migration.Options{Schema: schema})
+	must(e)
+	defer migr.Close()
+	must(migr.Up(ctx))
+	must(migr.Down(ctx, 2))
+	const insert = `INSERT INTO gateway_requests(id,tenant_id,project_id,principal_id,key_id,route,model,config_revision,deadline_at,started_at)
+ VALUES('original','t','p','n','k','chat','small',1,now(),`
+	_, e = db.Exec(ctx, insert+`now()-interval '1 day');
+ INSERT INTO gateway_attempts(id,request_id,principal_id,model,deployment,provider,resource,phase,config_revision,state,spec,estimated_tokens,deadline_at)
+ VALUES(repeat('a',32),'original','n','small','d','p','r','direct',1,'unknown','{}',10,now());
+ INSERT INTO gateway_accounts(scope_type,scope_id,metric,window_start,reserved) VALUES('project','p','cost',now(),123);
+ INSERT INTO gateway_reservations(attempt_id,scope_type,scope_id,metric,window_start,amount,state) VALUES(repeat('a',32),'project','p','cost',now(),123,'unknown');
+ INSERT INTO gateway_ledger(attempt_id,event_key,kind,data) VALUES(repeat('a',32),'existing','unknown','{}');`)
+	must(e)
+	must(migr.Up(ctx))
+	_, e = db.Exec(ctx, "SELECT gateway_extend_partitions(4)")
+	must(e)
+	if _, e = db.Exec(ctx, insert+`now()+interval '2 months')`); e == nil {
+		t.Fatal("duplicate across time partitions")
+	}
+	var n int
+	must(db.QueryRow(ctx, `SELECT count(*) FROM gateway_attempts a JOIN gateway_attempt_ids i ON a.id=i.id JOIN gateway_requests r ON a.request_id=r.id JOIN gateway_reservations h ON h.attempt_id=a.id JOIN gateway_ledger l ON l.attempt_id=a.id WHERE h.amount=123 AND l.event_key='existing' AND a.state='unknown'`).Scan(&n))
+	if n != 1 {
+		t.Fatal("lost existing accounting")
 	}
 }

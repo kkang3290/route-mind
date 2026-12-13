@@ -137,7 +137,15 @@ func CLI(ctx context.Context, args []string, out io.Writer, env func(string) str
 	if _, e := Verify(migrations.Files); e != nil {
 		return e
 	}
-	runner, e := Open(ctx, dsn, Options{Schema: schema})
+	var timeout time.Duration
+	if value := env("MIGRATION_STATEMENT_TIMEOUT"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil || d < time.Second || d > 24*time.Hour {
+			return fmt.Errorf("MIGRATION_STATEMENT_TIMEOUT must be between 1s and 24h")
+		}
+		timeout = d
+	}
+	runner, e := Open(ctx, dsn, Options{Schema: schema, StatementTimeout: timeout})
 	if e != nil {
 		return e
 	}

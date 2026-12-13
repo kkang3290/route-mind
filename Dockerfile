@@ -5,7 +5,7 @@ RUN npm ci --ignore-scripts
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.26.11-alpine AS go-base
+FROM golang:1.26.12-alpine AS go-base
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify

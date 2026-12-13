@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -79,7 +80,9 @@ func (p *lease) fail(err error) {
 func (p *lease) maintain() {
 	defer p.owner.wg.Done()
 	defer close(p.done)
-	ticker := time.NewTicker(time.Duration(p.owner.settings.RenewIntervalMS) * time.Millisecond)
+	// Only move renewals earlier, preserving the lease safety margin.
+	interval := time.Duration(p.owner.settings.RenewIntervalMS) * time.Millisecond
+	ticker := time.NewTicker(interval - time.Duration(rand.Int64N(int64(interval/8))))
 	defer ticker.Stop()
 	for {
 		select {

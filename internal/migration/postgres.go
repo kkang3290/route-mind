@@ -172,26 +172,41 @@ func CheckManagedSchema(ctx context.Context, pool *pgxpool.Pool, schema string) 
 	if e != nil {
 		return e
 	}
-	if s.Version < 20261201000100 {
+	if s.Version < 20261213000200 {
 		return fmt.Errorf("managed schema is outdated; run migrations and reviewed DML grants")
 	}
 	contracts := map[string]map[string]string{
-		"gateway_tenants":        {"id": "text", "policy": "jsonb", "revision": "bigint"},
-		"gateway_projects":       {"tenant_id": "text", "policy": "jsonb"},
-		"gateway_principals":     {"project_id": "text", "allow_agent": "boolean"},
-		"gateway_keys":           {"digest": "text", "principal_id": "text", "expires_at": "timestamp with time zone"},
-		"gateway_revisions":      {"document": "jsonb", "state": "text", "version": "bigint"},
-		"gateway_state":          {"desired_revision": "bigint", "resource_epoch": "text"},
-		"gateway_instances":      {"applied_revision": "bigint", "heartbeat_at": "timestamp with time zone"},
-		"gateway_requests":       {"id": "text", "deadline_at": "timestamp with time zone"},
-		"gateway_attempts":       {"request_id": "text", "spec": "jsonb", "state": "text", "version": "bigint"},
-		"gateway_accounts":       {"used": "bigint", "reserved": "bigint"},
-		"gateway_reservations":   {"amount": "bigint", "state": "text"},
-		"gateway_ledger":         {"event_key": "text", "data": "jsonb"},
-		"gateway_sessions":       {"digest": "text", "csrf_digest": "text", "credential_epoch": "text"},
-		"gateway_login_attempts": {"window_start": "timestamp with time zone", "attempts": "integer"},
-		"gateway_audit":          {"actor": "text", "data": "jsonb"},
-		"gateway_usage_daily":    {"cost_micros": "bigint", "unknown_count": "bigint"},
+		"gateway_users":             {"login": "text"},
+		"gateway_roles":             {"name": "text"},
+		"gateway_groups":            {"name": "text"},
+		"gateway_members":           {"user_id": "text"},
+		"gateway_bindings":          {"role_id": "text"},
+		"gateway_invitations":       {"digest": "text"},
+		"gateway_request_ids":       {"id": "text"},
+		"gateway_attempt_ids":       {"id": "text"},
+		"gateway_budget_credits":    {"available": "bigint"},
+		"gateway_holds":             {"attempt_id": "text"},
+		"gateway_exports":           {"owner_id": "text", "status": "text", "lease_id": "text", "available_at": "timestamp with time zone"},
+		"gateway_minute_accounts":   {"used": "bigint", "reserved": "bigint"},
+		"gateway_outbox_quarantine": {"entity_id": "text"},
+		"gateway_outbox":            {"entity": "text"},
+		"gateway_run_slots":         {"total": "bigint"},
+		"gateway_tenants":           {"id": "text", "policy": "jsonb", "revision": "bigint"},
+		"gateway_projects":          {"tenant_id": "text", "policy": "jsonb"},
+		"gateway_principals":        {"project_id": "text", "allow_agent": "boolean"},
+		"gateway_keys":              {"digest": "text", "principal_id": "text", "expires_at": "timestamp with time zone"},
+		"gateway_revisions":         {"document": "jsonb", "state": "text", "version": "bigint"},
+		"gateway_state":             {"platform_initialized": "boolean", "desired_revision": "bigint", "resource_epoch": "text"},
+		"gateway_instances":         {"applied_revision": "bigint", "heartbeat_at": "timestamp with time zone"},
+		"gateway_requests":          {"fact_revision": "bigint", "id": "text", "deadline_at": "timestamp with time zone"},
+		"gateway_attempts":          {"request_id": "text", "spec": "jsonb", "state": "text", "version": "bigint"},
+		"gateway_accounts":          {"used": "bigint", "reserved": "bigint", "bucket": "smallint"},
+		"gateway_reservations":      {"amount": "bigint", "state": "text"},
+		"gateway_ledger":            {"event_key": "text", "data": "jsonb"},
+		"gateway_sessions":          {"digest": "text", "csrf_digest": "text", "credential_epoch": "text"},
+		"gateway_login_attempts":    {"window_start": "timestamp with time zone", "attempts": "integer"},
+		"gateway_audit":             {"actor": "text", "data": "jsonb"},
+		"gateway_usage_daily":       {"cost_micros": "bigint", "unknown_count": "bigint"},
 	}
 	for table, columns := range contracts {
 		for name, kind := range columns {
@@ -204,6 +219,12 @@ func CheckManagedSchema(ctx context.Context, pool *pgxpool.Pool, schema string) 
 		qualified := pgx.Identifier{schema, table}.Sanitize()
 		if e = pool.QueryRow(ctx, "SELECT has_table_privilege(current_user,$1,'SELECT') AND has_table_privilege(current_user,$1,'INSERT') AND has_table_privilege(current_user,$1,'UPDATE') AND has_table_privilege(current_user,$1,'DELETE')", qualified).Scan(&allowed); e != nil || !allowed {
 			return fmt.Errorf("managed DML grants are missing for %s", table)
+		}
+	}
+	for _, view := range []string{"gateway_facts", "gateway_delivery_facts"} {
+		var allowed bool
+		if e = pool.QueryRow(ctx, "SELECT has_table_privilege(current_user,$1,'SELECT')", pgx.Identifier{schema, view}.Sanitize()).Scan(&allowed); e != nil || !allowed {
+			return fmt.Errorf("managed read grant is missing for %s", view)
 		}
 	}
 	return nil

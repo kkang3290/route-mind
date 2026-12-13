@@ -4,8 +4,12 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -16,6 +20,7 @@ import (
 	"github.com/kkang3290/route-mind/internal/data/postgres"
 	rediscoordination "github.com/kkang3290/route-mind/internal/data/redis"
 	"github.com/kkang3290/route-mind/internal/migration"
+	"github.com/kkang3290/route-mind/internal/observability"
 	"github.com/kkang3290/route-mind/internal/server"
 	"github.com/kkang3290/route-mind/internal/tools"
 	"github.com/kkang3290/route-mind/internal/webui"
@@ -27,6 +32,7 @@ import (
 )
 
 type Runtime struct {
+	metrics      *http.Server
 	HTTP         *kratoshttp.Server
 	pool         *pgxpool.Pool
 	providers    []*transport.Client
@@ -82,9 +88,15 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 		}
 		registry, spec := bootstrapManifest(r)
 		resourceEpoch = spec.ResourceEpoch
-		managed, e = postgres.NewManaged(runtime.pool, cfg.Database.Schema, registry, spec.ResourceEpoch)
+		managed, e = postgres.NewManaged(runtime.pool, cfg.Database.Schema, registry, spec.ResourceEpoch, postgres.ManagedOptions{DetailDays: cfg.Retention.DetailDays})
 		if e != nil {
 			return runtime, e
+		}
+		if cfg.App.Analytics && cfg.App.Role != "inference" {
+			managed.Analytics, e = postgres.NewWarehouse()
+			if e != nil {
+				return runtime, e
+			}
 		}
 		state, e := managed.Current(ctx)
 		if e != nil {
@@ -145,11 +157,15 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 		}
 		resourcePolicy := rediscoordination.Policy{Resources: options.ProviderResources, RequestLimit: cfg.Server.MaxConcurrent, PrincipalLimit: cfg.Server.PerPrincipalConcurrent, RatePerMinute: cfg.Server.RatePerMinute, Burst: cfg.Server.Burst, UpstreamLimit: cfg.Gateway.MaxConcurrent, ProviderLimit: cfg.Gateway.ProviderConcurrent, CircuitFailures: cfg.Gateway.CircuitFailures, CircuitCooldown: options.CircuitCooldown, Providers: identities}
 		var e error
-		runtime.coordination, e = rediscoordination.New(ctx, r.RedisURL, cfg.Coordination, resourcePolicy)
+		runtime.coordination, e = rediscoordination.NewSharded(ctx, r.RedisURL, cfg.Coordination, resourcePolicy, r.RequestShards)
 		if e != nil {
 			return runtime, e
 		}
 		options.Controller = runtime.coordination.Upstream()
+		if cfg.Gateway.LocalConcurrent > 0 {
+			options.MaxConcurrent = cfg.Gateway.LocalConcurrent
+			options.ProviderConcurrent = min(options.MaxConcurrent, options.ProviderConcurrent)
+		}
 	}
 	gateway, e := llm.NewGateway(catalog, clients, options)
 	if e != nil {
@@ -184,7 +200,7 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 			if err != nil {
 				return err
 			}
-			if state.Draining {
+			if state.Draining && cfg.App.Role != "admin" && cfg.App.Role != "worker" {
 				return llm.Failure("not_ready", "gateway is draining", 503)
 			}
 			if resolve != nil {
@@ -195,7 +211,7 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 				return err
 			}
 		}
-		if runtime.coordination != nil {
+		if runtime.coordination != nil && cfg.App.Role != "admin" && cfg.App.Role != "worker" {
 			return runtime.coordination.Ready(c)
 		}
 		return nil
@@ -206,21 +222,31 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 			credentials = append(credentials, server.Credential{Principal: p, Key: r.Keys[p.ID]})
 		}
 	}
-	httpOptions := server.Options{Server: cfg.Server, Principals: credentials, Logger: logger}
+	httpOptions := server.Options{Role: cfg.App.Role, Server: cfg.Server, Principals: credentials, Logger: logger}
 	if runtime.coordination != nil {
 		httpOptions.Admission = runtime.coordination.Admission()
 		httpOptions.CoordinationMetrics = runtime.coordination.WriteMetrics
 	}
 	if managed != nil {
 		httpOptions.Managed = managed
-		if cfg.Admin.Enabled {
+		if cfg.Admin.Enabled && cfg.App.Role != "worker" && cfg.App.Role != "inference" {
 			httpOptions.Admin = &server.AdminOptions{Store: managed, Config: cfg.Admin, Credential: r.AdminSecret}
+			if runtime.coordination != nil {
+				httpOptions.Admin.Limiter = runtime.coordination
+			}
 			httpOptions.Console = webui.Handler()
 		}
-		var mu sync.Mutex
+		var mu sync.RWMutex
 		cachedRevision := appliedRevision
 		cached := dependencies
 		resolve = func(c context.Context, state cp.State) (server.Dependencies, error) {
+			mu.RLock()
+			if state.DesiredRevision == cachedRevision {
+				v := cached
+				mu.RUnlock()
+				return v, nil
+			}
+			mu.RUnlock()
 			mu.Lock()
 			defer mu.Unlock()
 			if state.DesiredRevision == cachedRevision {
@@ -282,51 +308,85 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 			return runtime, e
 		}
 	}
+	var metricsHandler http.Handler
+	httpOptions.ExposeMetrics = func(h http.Handler) { metricsHandler = h }
+	httpOptions.PrivateMetrics = os.Getenv("METRICS_ADDRESS") != ""
+	httpOptions.RuntimeMetrics = func(w io.Writer) {
+		if runtime.pool != nil {
+			stats := runtime.pool.Stat()
+			fmt.Fprintf(w, "route_mind_pg_connections %d\nroute_mind_pg_acquired %d\nroute_mind_pg_max %d\nroute_mind_pg_wait_total %d\nroute_mind_pg_acquire_seconds_total %g\n", stats.TotalConns(), stats.AcquiredConns(), stats.MaxConns(), stats.EmptyAcquireCount(), stats.AcquireDuration().Seconds())
+			c, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer stop()
+			if n, err := managed.Lag(c); err == nil {
+				if n, err := managed.Quarantined(c); err == nil {
+					fmt.Fprintf(w, "route_mind_outbox_quarantined %d\n", n)
+				}
+				fmt.Fprintf(w, "route_mind_outbox_lag_seconds %d\nroute_mind_pg_available 1\n", n)
+			} else {
+				fmt.Fprintln(w, "route_mind_pg_available 0")
+			}
+		}
+	}
 	runtime.HTTP, e = server.New(httpOptions, dependencies)
 	if e != nil {
 		return runtime, e
 	}
+	runtime.metrics, e = observability.Listen(metricsHandler)
+	if e != nil {
+		return runtime, e
+	}
 	runtime.HTTP.Server.BaseContext = func(net.Listener) context.Context { return ctx }
-	runtime.HTTP.Server.RegisterOnShutdown(cancel)
-	go func() {
-		defer close(runtime.done)
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		lastRetention := time.Now()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if reportInstance != nil {
-					if err := reportInstance(ctx); err != nil && ctx.Err() == nil && logger != nil {
-						logger.Error("instance_refresh_failed", "code", llm.AsError(err).Code)
-					}
-				}
-				if store != nil {
-					if err := store.Reap(ctx, 64); err != nil && ctx.Err() == nil && logger != nil {
-						logger.Error("run_maintenance_failed", "code", llm.AsError(err).Code)
-					}
-				}
-				if managed != nil {
-					if time.Since(lastRetention) >= time.Minute {
-						lastRetention = time.Now()
-						if err := managed.RetainMetadata(ctx, postgres.Retention{DetailDays: cfg.Retention.DetailDays, AuditDays: cfg.Retention.AuditDays}, 64); err != nil && ctx.Err() == nil && logger != nil {
-							logger.Error("metadata_retention_failed", "code", llm.AsError(err).Code)
-						}
-					}
-					if err := managed.ReapAccounting(ctx, 64); err != nil && ctx.Err() == nil && logger != nil {
-						logger.Error("accounting_maintenance_failed", "code", llm.AsError(err).Code)
+	// Each task has one bounded execution loop. A slow warehouse must
+	// not delay heartbeat, Run expiry, reconciliation, or retention.
+	var tasks sync.WaitGroup
+	schedule := func(name string, period time.Duration, timeout time.Duration, job func(context.Context) error) {
+		tasks.Add(1)
+		go func() {
+			defer tasks.Done()
+			ticker := time.NewTicker(period)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					c, cancel := context.WithTimeout(ctx, timeout)
+					err := job(c)
+					cancel()
+					if err != nil && ctx.Err() == nil && logger != nil {
+						logger.Error(name+"_failed", "code", llm.AsError(err).Code)
 					}
 				}
 			}
+		}()
+	}
+	if reportInstance != nil {
+		schedule("instance_refresh", 5*time.Second, 5*time.Second, reportInstance)
+	}
+	if cfg.App.Role != "admin" && cfg.App.Role != "inference" {
+		if store != nil {
+			schedule("run_maintenance", time.Second, 5*time.Second, func(c context.Context) error { return store.Reap(c, 256) })
 		}
-	}()
+		if managed != nil {
+			if managed.Analytics != nil {
+				schedule("analytics_delivery", time.Second, 5*time.Second, func(c context.Context) error { _, err := managed.Deliver(c); return err })
+			}
+			schedule("report", time.Second, 12*time.Second, managed.ProcessExports)
+			schedule("metadata_retention", time.Second, 5*time.Second, func(c context.Context) error {
+				return managed.RetainMetadata(c, postgres.Retention{DetailDays: cfg.Retention.DetailDays, AuditDays: cfg.Retention.AuditDays}, 2048)
+			})
+			schedule("accounting_maintenance", time.Second, 5*time.Second, func(c context.Context) error { return managed.ReapAccounting(c, 64) })
+		}
+	}
+	go func() { <-ctx.Done(); tasks.Wait(); close(runtime.done) }()
 	return runtime, nil
 }
 func (r *Runtime) Close() {
 	r.once.Do(func() {
 		r.cancel()
+		if r.metrics != nil {
+			_ = r.metrics.Close()
+		}
 		<-r.done
 		if r.coordination != nil {
 			_ = r.coordination.Close()

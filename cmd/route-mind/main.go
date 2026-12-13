@@ -12,6 +12,7 @@ import (
 	"github.com/go-kratos/kratos/v2"
 	"github.com/kkang3290/route-mind/internal/app"
 	"github.com/kkang3290/route-mind/internal/config"
+	"github.com/kkang3290/route-mind/internal/observability"
 )
 
 var version = "dev"
@@ -70,12 +71,18 @@ func main() {
 		logger.Info("bootstrap_complete", "schema", cfg.Config.Database.Schema)
 		return
 	}
+	stopTracing, e := observability.Init(context.Background(), cfg.Config.App.Role)
+	if e != nil {
+		logger.Error("tracing_setup_failed")
+		os.Exit(1)
+	}
+	defer stopTracing()
 	runtime, e := app.Open(context.Background(), cfg, logger)
 	if e != nil {
 		logger.Error("startup_failed", "error", e.Error())
 		os.Exit(1)
 	}
-	application := kratos.New(kratos.Name("route-mind"), kratos.Version(version), kratos.Server(runtime.HTTP), kratos.StopTimeout(10*time.Second))
+	application := kratos.New(kratos.Name("route-mind"), kratos.Version(version), kratos.Server(runtime.HTTP), kratos.StopTimeout(time.Duration(cfg.Config.Server.RequestSeconds+10)*time.Second))
 	e = application.Run()
 	runtime.Close()
 	if e != nil {

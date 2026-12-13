@@ -38,6 +38,7 @@ type Metrics struct {
 }
 
 type Coordinator struct {
+	shards         []*Coordinator
 	client         *goredis.Client
 	settings       reliability.Settings
 	policy         Policy
@@ -60,7 +61,7 @@ type controller struct {
 
 func New(parent context.Context, raw string, s reliability.Settings, p Policy) (*Coordinator, error) {
 	if s.Mode != "redis" {
-		return nil, errors.New("Redis coordinator requires redis mode")
+		return nil, errors.New("expected redis mode for the Redis coordinator")
 	}
 	if err := s.Validate(); err != nil {
 		return nil, err
@@ -68,7 +69,7 @@ func New(parent context.Context, raw string, s reliability.Settings, p Policy) (
 	if err := reliability.ValidateRedisURL(raw, s.AllowInsecureLocal, false); err != nil {
 		return nil, err
 	}
-	if p.RequestLimit < 1 || p.RequestLimit > 4096 || p.PrincipalLimit < 1 || p.PrincipalLimit > p.RequestLimit || p.RatePerMinute < 1 || p.RatePerMinute > 100000000 || p.Burst < 1 || p.Burst > 1000000 || p.UpstreamLimit < 1 || p.UpstreamLimit > 4096 || p.ProviderLimit < 1 || p.ProviderLimit > p.UpstreamLimit || p.CircuitFailures < 0 || p.CircuitFailures > 1000 || p.CircuitCooldown < time.Millisecond || p.CircuitCooldown > 300*time.Second || len(p.Providers) == 0 {
+	if p.RequestLimit < 1 || p.RequestLimit > 1000000 || p.PrincipalLimit < 1 || p.PrincipalLimit > p.RequestLimit || p.RatePerMinute < 1 || p.RatePerMinute > 100000000 || p.Burst < 1 || p.Burst > 1000000 || p.UpstreamLimit < 1 || p.UpstreamLimit > 1000000 || p.ProviderLimit < 1 || p.ProviderLimit > p.UpstreamLimit || p.CircuitFailures < 0 || p.CircuitFailures > 1000 || p.CircuitCooldown < time.Millisecond || p.CircuitCooldown > 300*time.Second || len(p.Providers) == 0 {
 		return nil, errors.New("invalid coordination policy")
 	}
 	p.Providers = append([]ProviderIdentity(nil), p.Providers...)
@@ -117,7 +118,8 @@ func New(parent context.Context, raw string, s reliability.Settings, p Policy) (
 		Version               int
 		Policy                Policy
 		TTL, Renew, Operation int
-	}{2, p, s.LeaseTTLMS, s.RenewIntervalMS, s.OperationTimeoutMS})
+		RequestShards         []string `json:",omitempty"`
+	}{2, p, s.LeaseTTLMS, s.RenewIntervalMS, s.OperationTimeoutMS, s.ShardEnvs})
 	sum := sha256.Sum256(encoded)
 	opts, err := goredis.ParseURL(raw)
 	if err != nil {
@@ -161,6 +163,11 @@ func New(parent context.Context, raw string, s reliability.Settings, p Policy) (
 func (c *Coordinator) Admission() reliability.Admission { return controller{c, "request"} }
 func (c *Coordinator) Upstream() llm.AttemptController  { return controller{c, "upstream"} }
 func (c *Coordinator) Ready(ctx context.Context) error {
+	for _, shard := range c.shards {
+		if e := shard.Ready(ctx); e != nil {
+			return e
+		}
+	}
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
@@ -188,12 +195,19 @@ func (c *Coordinator) Close() error {
 		c.cancel()
 		c.mu.Unlock()
 		c.wg.Wait()
+		for _, shard := range c.shards {
+			_ = shard.Close()
+		}
 		c.closeErr = c.client.Close()
 	})
 	return c.closeErr
 }
 
 func (c controller) Acquire(ctx context.Context, scope string) (llm.Permit, error) {
+	if shards := c.coordinator.shards; c.kind == "request" && len(shards) > 0 {
+		h := sha256.Sum256([]byte(scope))
+		return shards[int(h[0])%len(shards)].Admission().Acquire(ctx, scope)
+	}
 	return c.acquire(ctx, scope, "")
 }
 func (c controller) AcquireDeployment(ctx context.Context, d llm.Deployment) (llm.Permit, error) {
@@ -208,7 +222,7 @@ func (c controller) acquire(ctx context.Context, scope, circuit string) (llm.Per
 	if err := llm.ContextError(ctx); err != nil {
 		return nil, err
 	}
-	if scope == "" || len(scope) > 64 || (c.kind == "upstream" && !owner.providers[scope]) {
+	if scope == "" || len(scope) > 128 || (c.kind == "upstream" && !owner.providers[scope]) {
 		return nil, &llm.Error{Control: true, Code: "invalid_request", Message: "invalid coordination scope", Status: 400}
 	}
 	id := uniqueID()
@@ -367,4 +381,55 @@ func lostLease() error {
 }
 func policyMismatch() error {
 	return &llm.Error{Control: true, Code: "coordination_policy_mismatch", Message: "coordination policy missing or incompatible", Status: 503}
+}
+
+// NewSharded statically apportions the request cap. All deployments continue
+// using the original upstream coordinator, including shared provider pools.
+func NewSharded(ctx context.Context, raw string, s reliability.Settings, p Policy, urls []string) (*Coordinator, error) {
+	if len(urls) != len(s.ShardEnvs) || len(urls) > 32 || len(urls)*p.PrincipalLimit > p.RequestLimit {
+		return nil, errors.New("invalid request shards")
+	}
+	c, e := New(ctx, raw, s, p)
+	if e != nil {
+		return nil, e
+	}
+	for i, u := range urls {
+		shard := s
+		shard.Namespace = s.Namespace + "-req-" + strconv.Itoa(i)
+		sp := p
+		sp.RequestLimit = p.RequestLimit / len(urls)
+		if i < p.RequestLimit%len(urls) {
+			sp.RequestLimit++
+		}
+		child, e := New(ctx, u, shard, sp)
+		if e != nil {
+			_ = c.Close()
+			return nil, e
+		}
+		c.shards = append(c.shards, child)
+	}
+	return c, nil
+}
+
+var loginScript = goredis.NewScript(`local n=tonumber(redis.call('GET',KEYS[1]) or '0')
+if n>=tonumber(ARGV[1]) then return 0 end
+if ARGV[2]=='1' then
+ if redis.call('INCR',KEYS[1])==1 then redis.call('EXPIRE',KEYS[1],900) end
+end
+return 1`)
+
+func (c *Coordinator) LoginFailures(ctx context.Context, key string, limit int, record bool) error {
+	node := c
+	h := sha256.Sum256([]byte(key))
+	if len(c.shards) > 0 {
+		node = c.shards[int(h[0])%len(c.shards)]
+	}
+	allowed, err := loginScript.Run(ctx, node.client, []string{node.prefix + "login:" + hex.EncodeToString(h[:])}, limit, record).Int()
+	if err != nil {
+		return unavailable()
+	}
+	if allowed == 0 {
+		return &llm.Error{Control: true, Status: 429, Code: "rate_limited", RetryAfter: "900", Message: "too many failed sign-in attempts"}
+	}
+	return nil
 }

@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	cp "github.com/kkang3290/route-mind/internal/controlplane"
 	"github.com/kkang3290/route-mind/pkg/llm"
-	"strings"
-	"time"
 )
 
 func policyTable(scope string) (string, bool) {
+	if scope == "groups" {
+		return "gateway_groups", true
+	}
 	if scope == "keys" {
 		return "gateway_keys", true
 	}
@@ -49,7 +53,11 @@ func (m *Managed) Policy(parent context.Context, scope, id string) (cp.PolicyRec
   coalesce(sum(a.used) FILTER(WHERE a.window_start=w.start),0)::bigint,
   coalesce(sum(a.reserved) FILTER(WHERE a.window_start=w.start),0)::bigint,
   coalesce(sum(a.reserved) FILTER(WHERE w.metric='cost' AND a.window_start<>w.start),0)::bigint
- FROM windows w LEFT JOIN `+m.table("gateway_accounts")+` a ON a.metric=w.metric AND a.scope_type=$1 AND a.scope_id=$2
+ FROM windows w LEFT JOIN (
+ SELECT scope_type,scope_id,metric,window_start,used,reserved FROM `+m.table("gateway_accounts")+`
+ UNION ALL
+ SELECT scope_type,scope_id,metric,window_start,used,reserved FROM `+m.table("gateway_minute_accounts")+`
+ ) a ON a.metric=w.metric AND a.scope_type=$1 AND a.scope_id=$2 AND (a.window_start=w.start OR (a.metric='cost' AND a.reserved>0))
  GROUP BY w.metric,w.start ORDER BY w.metric`, strings.TrimSuffix(scope, "s"), id)
 	if e != nil {
 		return out, managedErr(e)

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: route-mind
+description: Route Mind managed gateway, console and analytics workers
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

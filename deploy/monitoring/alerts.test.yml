@@ -1,0 +1,55 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'route_mind_inference_requests_total{outcome="completed"}'
+        values: '0+998x15'
+      - series: 'route_mind_inference_requests_total{outcome="delivery_failed"}'
+        values: '0+2x15'
+      - series: 'route_mind_http_5xx_total'
+        values: '0+0x15'
+      - series: 'route_mind_http_requests_total'
+        values: '0+100000x15'
+      - series: 'route_mind_inference_requests_total{outcome="rejected"}'
+        values: '0+10000x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RequestErrors
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: {summary: '推理失败率超过 0.1%，包含流式中断'}
+  - interval: 1m
+    input_series:
+      - series: 'route_mind_gateway_processing_seconds_count'
+        values: '0+1000x15'
+      - series: 'route_mind_gateway_processing_seconds_bucket{le="0.05"}'
+        values: '0+940x15'
+      - series: 'route_mind_gateway_processing_seconds_bucket{le="0.15"}'
+        values: '0+995x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayProcessingP95Slow
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: '推理在上游调用之外的 P95 耗时超过 50 ms'}
+      - eval_time: 10m
+        alertname: GatewayProcessingSlow
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'route_mind_gateway_processing_seconds_count'
+        values: '0+1000x15'
+      - series: 'route_mind_gateway_processing_seconds_bucket{le="0.05"}'
+        values: '0+955x15'
+      - series: 'route_mind_gateway_processing_seconds_bucket{le="0.15"}'
+        values: '0+985x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayProcessingP95Slow
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: GatewayProcessingSlow
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: '推理在上游调用之外的 P99 耗时超过 150 ms'}

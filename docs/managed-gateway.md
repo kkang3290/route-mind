@@ -38,7 +38,7 @@ make build             # 前端 → console tag → Go embed，生产无 Node �
 # 或 make build-go：无 Node 的库/迁移开发构建，控制台明确返回未构建
 ```
 
-访问 `/admin/`。管理 API 为 `/admin/api/v1/`，与推理认证独立。管理员凭据换取服务端 opaque session；只存 digest。Cookie 为 HttpOnly、SameSite Strict、生产 Secure、host-only；变更必须同时满足精确 Origin 和内存中的 CSRF。退出撤销会话，浏览器不使用 localStorage 存认证材料。SPA fallback 不覆盖管理 API。端点、密钥引用和资源注册表只能由操作员提供，浏览器不能自定义 URL 或读取任意环境变量。
+访问 `/admin/`。管理 API 为 `/admin/api/v1/`，与推理认证独立。首次可使用管理员凭据换取服务端 opaque session。激活首位平台管理员后改用个人登录名和密码。原环境凭据仍用于会话代次校验。详见[成员、权限和用量分析](production.md)。Cookie 为 HttpOnly、SameSite Strict、生产 Secure、host-only；变更必须同时满足精确 Origin 和内存中的 CSRF。退出撤销会话，浏览器不使用 localStorage 存认证材料。SPA fallback 不覆盖管理 API。端点、密钥引用和资源注册表只能由操作员提供，浏览器不能自定义 URL 或读取任意环境变量。
 
 注册表是操作员审核的端点 allowlist，不是任意 URL 代理。外部连接要求 HTTPS/TLS 校验，禁止自动跟随重定向；明文仅允许显式 loopback mock。部署方还必须在网络出口和 DNS 层限制这些 Provider 目的地，隔离云元数据和内部管理网段。本版没有内置 DNS pinning 或通用 IP 网段过滤器，不能将操作员配置的任意 HTTPS 主机自动视为经过网络隔离；需要内网 Provider 时应在部署策略中单独授权。
 
@@ -102,15 +102,15 @@ bin/route-mind install-resources -conf /operator/next.yaml \
 
 - 请求/attempt/ledger/audit 默认不保存 prompt、模型回答或工具参数。元数据含租户/项目/主体/Key ID、Run/operation ID、路由、状态、耗时、usage、价格、费用、相关 ID。
 - **原生 Run 不同**：为恢复执行确实保存输入、观察及工具 journal，默认终态保留 24 小时；不要把“账本无内容”解读为所有存储无内容。
-- 默认已结清明细 30 天，管理审计 90 天，支持 1–3650 天。每分钟按有界批次清理。先事务汇总到 UTC 日，再删已解决 ledger/reservation/attempt/request。usage 查询将实时与日汇总置于同一 repeatable-read 快照，不重复计算。
+- 默认已结清明细 30 天，管理审计 90 天，支持 1–3650 天。维护进程每秒尝试一个有界批次。归档与纠账按请求、调用的顺序加锁，在新快照中复查队列、状态和时间条件。先在事务内汇总到 UTC 日，再删除已解决的 ledger、reservation、hold、attempt 和 request。usage 查询将实时与日汇总置于同一 repeatable-read 快照，不重复计算。
 - 用量 API/概览按 UTC 整日统计，查询时间范围向外取整，响应 `from/to` 是实际范围。不能把历史日汇总当作精确小时或部分日数据。
-- unknown、未结清 hold、必要核对证据和 enforcement account 不按明细 TTL 删除；Run DELETE 不删除账本。日汇总当前长期保留，备份另有部署方保留规则。长期未决项需操作员定期对账，不可通过 TTL 擦除。
+- unknown、未结清 hold、必要核对证据和 enforcement account 不按明细 TTL 删除；Run DELETE 不删除账本。日汇总保留 24 个月，备份另有部署方保留规则。长期未决项需操作员定期对账，不可通过 TTL 擦除。
 
 ## 可观测性
 
-`/metrics` 需要推理认证，提供有限 model/deployment/phase/error 标签、attempt duration/TTFT 直方图、输出 token/耗时、取消及流中断；`route_mind_dispatch_rejections_total` 单独统计派发前的容量、协调、业务 429 和熔断拒绝，不增加真实 attempt 数或耗时样本。全部候选熔断、尚未选中部署时用 `deployment="__none__"`。标签组合共享 256 个正常组合与 overflow bucket，无 request ID 或内容标签。已有全局/Redis 许可拒绝计数同时保留。
+默认 `/metrics` 需要推理认证。设置 `METRICS_ADDRESS` 后改用单独的 Bearer 认证端口。指标提供有限 model/deployment/phase/error 标签、attempt duration/TTFT 直方图、输出 token/耗时、取消及流中断；`route_mind_dispatch_rejections_total` 单独统计派发前的容量、协调、业务 429 和熔断拒绝，不增加真实 attempt 数或耗时样本。全部候选熔断、尚未选中部署时用 `deployment="__none__"`。标签组合共享 256 个正常组合与 overflow bucket，无 request ID 或内容标签。已有全局/Redis 许可拒绝计数同时保留。
 
-内置 `upstream_span` 结构化日志包含服务端 trace/span/request/attempt ID、路由、阶段、错误码、耗时、可信 usage 状态和经限制的 upstream request ID。向上游发送 W3C `traceparent`；不信任任意入站 trace header，不记录内容、Authorization、cookie 或 DSN。这是 content-free span 日志和上下文传播，**不是 OTLP exporter**。按部署需要将日志收集到可信系统并配置访问控制/保留；不要把内容塞入 trace 属性。
+内置 `upstream_span` 结构化日志包含服务端 trace/span/request/attempt ID、路由、阶段、错误码、耗时、可信 usage 状态和经限制的 upstream request ID。向上游发送 W3C `traceparent`；不信任任意入站 trace header，不记录内容、Authorization、cookie 或 DSN。设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 可开启批量 OTLP/HTTP 导出。按部署需要将日志收集到可信系统并配置访问控制/保留；不要把内容塞入 trace 属性。
 
 ## 验证
 

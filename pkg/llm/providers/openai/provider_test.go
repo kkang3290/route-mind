@@ -108,7 +108,7 @@ func TestProviderErrorsAndRedirectsDoNotExposeSecrets(t *testing.T) {
 	defer destination.Close()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/redirect/chat/completions" {
-			http.Redirect(w, r, destination.URL, 302)
+			http.Redirect(w, r, destination.URL, http.StatusFound)
 			return
 		}
 		w.Header().Set("Retry-After", "1")

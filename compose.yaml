@@ -36,6 +36,7 @@ services:
     environment:
       MIGRATION_DATABASE_URL: postgres://route_mind_migrator:${POSTGRES_MIGRATION_PASSWORD:?set POSTGRES_MIGRATION_PASSWORD}@postgres:5432/route_mind?sslmode=disable
       DATABASE_SCHEMA: public
+      MIGRATION_STATEMENT_TIMEOUT: ${MIGRATION_STATEMENT_TIMEOUT:-30s}
       APP_ENV: development
     depends_on:
       postgres: {condition: service_healthy}

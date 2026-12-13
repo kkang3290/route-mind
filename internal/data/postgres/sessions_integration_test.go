@@ -15,7 +15,7 @@ func TestManagedSessionsAreDigestOnlyAndBoundToCredentialEpoch(t *testing.T) {
 	m, _, pool, schema := managedFixture(t)
 	ctx := context.Background()
 	epoch := cp.Digest("admin credential")
-	token, s, e := m.CreateSession(ctx, epoch, 8*time.Hour, 30*time.Minute)
+	token, s, e := m.LoginSession(ctx, epoch, 8*time.Hour, 30*time.Minute, "", "")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -50,16 +50,16 @@ func TestManagedLoginThrottleIsSharedAndSurvivesDenials(t *testing.T) {
 	m, _ := managed(t)
 	ctx := context.Background()
 	for range 10 {
-		if e := m.AllowLogin(ctx, cp.Digest("client")); e != nil {
+		if e := m.LoginFailures(ctx, cp.Digest("client"), 10, true); e != nil {
 			t.Fatal(e)
 		}
 	}
 	for range 2 {
-		if e := m.AllowLogin(ctx, cp.Digest("client")); e == nil || llm.AsError(e).Status != 429 {
+		if e := m.LoginFailures(ctx, cp.Digest("client"), 10, true); e == nil || llm.AsError(e).Status != 429 {
 			t.Fatalf("login throttle reset on denial: %v", e)
 		}
 	}
-	if e := m.AllowLogin(ctx, cp.Digest("other-client")); e != nil {
+	if e := m.LoginFailures(ctx, cp.Digest("other-client"), 10, true); e != nil {
 		t.Fatalf("per-address limiter merged independent clients: %v", e)
 	}
 }

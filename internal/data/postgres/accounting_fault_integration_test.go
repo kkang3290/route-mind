@@ -18,7 +18,7 @@ func TestManagedPrepareAndSettlementReconcileLostCommitAcknowledgements(t *testi
 	if e != nil {
 		t.Fatal(e)
 	}
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := faulty.Prepare(ctx, s)
 	if e != nil {
 		t.Fatalf("committed prepare not reconciled: %v", e)
@@ -63,7 +63,7 @@ func TestManagedLostDispatchAcknowledgementDoesNotAuthorizeReplayOrRefund(t *tes
 	if e != nil {
 		t.Fatal(e)
 	}
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := faulty.Prepare(ctx, s)
 	if e != nil {
 		t.Fatal(e)

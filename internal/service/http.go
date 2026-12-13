@@ -22,10 +22,15 @@ import (
 	"github.com/kkang3290/route-mind/internal/biz"
 	"github.com/kkang3290/route-mind/internal/config"
 	cp "github.com/kkang3290/route-mind/internal/controlplane"
+	"github.com/kkang3290/route-mind/internal/observability"
 	"github.com/kkang3290/route-mind/internal/reliability"
 	"github.com/kkang3290/route-mind/pkg/agent"
 	"github.com/kkang3290/route-mind/pkg/llm"
 	"github.com/kkang3290/route-mind/pkg/llm/protocol"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Credential struct {
@@ -33,6 +38,10 @@ type Credential struct {
 	Key string
 }
 type Options struct {
+	ExposeMetrics       func(http.Handler)
+	RuntimeMetrics      func(io.Writer)
+	PrivateMetrics      bool
+	Role                string
 	Console             http.Handler
 	Admin               *AdminOptions
 	Managed             ManagedAdmission
@@ -45,6 +54,10 @@ type Options struct {
 }
 type Dependencies = biz.Application
 type Handler struct {
+	outcomes                                                  [len(outcomeLabels)]atomic.Uint64
+	processing, ttft                                          observability.Histogram
+	duration, admit                                           observability.Histogram
+	serverErrors, denials, streams                            atomic.Int64
 	admin                                                     http.Handler
 	options                                                   Options
 	app                                                       Dependencies
@@ -56,10 +69,11 @@ type Handler struct {
 type principalKey struct{}
 type responseWriter struct {
 	http.ResponseWriter
-	status         int
-	ioMu           sync.Mutex
-	requestContext context.Context
-	streamActive   bool
+	status                      int
+	ioMu                        sync.Mutex
+	requestContext              context.Context
+	streamActive                bool
+	interrupted, deliveryFailed bool
 }
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -73,7 +87,11 @@ func (w *responseWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(200)
 	}
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	if err != nil || n != len(b) {
+		w.deliveryFailed = true
+	}
+	return n, err
 }
 func New(o Options, a Dependencies) (http.Handler, error) {
 	if a.Catalog == nil || a.Gateway == nil || a.Engine == nil && (!a.GatewayOnly || a.Store != nil) {
@@ -128,7 +146,11 @@ func New(o Options, a Dependencies) (http.Handler, error) {
 	if backend == nil {
 		backend = local
 	}
-	h := &Handler{options: o, app: a, mux: http.NewServeMux(), slots: make(chan struct{}, o.Server.MaxConcurrent), admission: backend, metricsAdmission: local}
+	localSlots := o.Server.MaxConcurrent
+	if o.Server.LocalConcurrent > 0 {
+		localSlots = o.Server.LocalConcurrent
+	}
+	h := &Handler{options: o, app: a, mux: http.NewServeMux(), slots: make(chan struct{}, localSlots), admission: backend, metricsAdmission: local}
 	if o.Admin != nil {
 		h.admin, err = NewAdmin(*o.Admin)
 		if err != nil {
@@ -141,7 +163,12 @@ func New(o Options, a Dependencies) (http.Handler, error) {
 	h.mux.HandleFunc("/v1/models", h.models)
 	h.mux.HandleFunc("/v1/agent/runs", h.createRun)
 	h.mux.HandleFunc("/v1/agent/runs/", h.runResource)
-	h.mux.HandleFunc("/metrics", h.metrics)
+	if o.ExposeMetrics != nil {
+		o.ExposeMetrics(http.HandlerFunc(h.metrics))
+	}
+	if !o.PrivateMetrics {
+		h.mux.HandleFunc("/metrics", h.metrics)
+	}
 	h.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, format(r), llm.Failure("not_found", "route not found", 404))
 	})
@@ -166,6 +193,13 @@ func route(r *http.Request) string {
 func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	w := &responseWriter{ResponseWriter: raw}
 	start := time.Now()
+	traceCtx, span := otel.Tracer("route-mind").Start(r.Context(), route(r), trace.WithSpanKind(trace.SpanKindServer))
+	defer span.End()
+	var provider *llm.ProviderClock
+	if isInference(r) && h.options.Role != "admin" && h.options.Role != "worker" {
+		traceCtx, provider = llm.WithProviderClock(traceCtx)
+	}
+	r = r.WithContext(traceCtx)
 	w.Header().Set("X-Request-ID", agent.NewID())
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -176,19 +210,43 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	}
 	defer func() {
 		if recover() != nil {
+			w.interrupted = true
 			if w.status == 0 {
 				writeError(w, format(r), llm.Failure("internal_error", "internal error", 500))
 			} else if strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
 				_ = frame(w, "error", protocol.ErrorPayload(format(r), llm.Failure("internal_error", "stream interrupted", 500)), h.options.Server.WriteSeconds)
 			}
 		}
+		span.SetAttributes(attribute.Int("http.response.status_code", w.status), attribute.String("request.id", w.Header().Get("X-Request-ID")))
+		outcome := ""
+		if provider != nil {
+			elapsed, failed := provider.Snapshot()
+			idx := inferenceOutcome(w, traceCtx.Err(), failed)
+			h.outcomes[idx].Add(1)
+			outcome = outcomeLabels[idx]
+			if idx != rejected && idx != cancelled {
+				h.processing.Observe(max(0, time.Since(start)-elapsed))
+			}
+			span.SetAttributes(attribute.String("inference.outcome", outcome))
+			if idx == gatewayFailed || idx == upstreamFailed || idx == deliveryFailed {
+				span.SetStatus(codes.Error, outcome)
+			}
+		}
+		if w.status >= 500 {
+			h.serverErrors.Add(1)
+			span.SetStatus(codes.Error, "gateway error")
+		}
+		if w.status == 429 {
+			h.denials.Add(1)
+		}
+		h.duration.Observe(time.Since(start))
 		h.requests.Add(1)
 		h.elapsed.Add(time.Since(start).Nanoseconds())
 		if w.status >= 400 {
 			h.failures.Add(1)
 		}
 		if h.options.Logger != nil {
-			h.options.Logger.Info("http_request", "request_id", w.Header().Get("X-Request-ID"), "method", r.Method, "route", route(r), "status", w.status, "duration_ms", time.Since(start).Milliseconds())
+			h.options.Logger.Info("http_request", "trace_id", span.SpanContext().TraceID().String(), "request_id", w.Header().Get("X-Request-ID"), "method", r.Method, "route", route(r), "inference_outcome", outcome, "status", w.status, "duration_ms", time.Since(start).Milliseconds())
 		}
 	}()
 	if strings.HasPrefix(r.URL.Path, "/admin/api/") {
@@ -226,6 +284,17 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 		return
 	}
+	if (h.options.Role == "admin" || h.options.Role == "worker") && r.URL.Path != "/metrics" {
+		writeError(w, "openai", llm.Failure("not_found", "route unavailable", 404))
+		return
+	}
+	select {
+	case h.slots <- struct{}{}:
+	default:
+		writeError(w, format(r), &llm.Error{Control: true, Code: "overloaded", Message: "local request capacity reached", Status: 503, RetryAfter: "1"})
+		return
+	}
+	defer func() { <-h.slots }()
 	var p config.Principal
 	var e error
 	if h.options.Managed != nil {
@@ -240,13 +309,6 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(h.options.Server.RequestSeconds)*time.Second)
 	defer cancel()
-	select {
-	case h.slots <- struct{}{}:
-	default:
-		writeError(w, format(r), &llm.Error{Control: true, Code: "overloaded", Message: "local request capacity reached", Status: 503, RetryAfter: "1"})
-		return
-	}
-	defer func() { <-h.slots }()
 	backend := h.admission
 	if r.URL.Path == "/metrics" {
 		backend = h.metricsAdmission
@@ -287,6 +349,7 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 			<-interrupted
 		}
 	}()
+	h.admit.Observe(time.Since(start))
 	h.mux.ServeHTTP(w, r.WithContext(ctx))
 }
 func (h *Handler) authenticate(r *http.Request) (config.Principal, error) {
@@ -423,7 +486,9 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 				if first && v.Type == "text_delta" && v.Text != "" {
 					first = false
 					h.firstTokens.Add(1)
-					h.firstTokenNanos.Add(time.Since(lazy.at).Nanoseconds())
+					elapsed := time.Since(lazy.at)
+					h.firstTokenNanos.Add(elapsed.Nanoseconds())
+					h.ttft.Observe(elapsed)
 				}
 				return encoder.Event(v)
 			}
@@ -463,6 +528,9 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 	}
 }
 func (h *Handler) streamFailed(w http.ResponseWriter, r *http.Request, e error) {
+	if rw, ok := w.(*responseWriter); ok {
+		rw.interrupted = true
+	}
 	if h.options.Managed != nil {
 		if rec, ok := r.Context().Value(recordKey{}).(*requestRecord); ok && rec.started {
 			rec.deliveryFailed = true
@@ -508,8 +576,21 @@ func (h *Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	if !method(w, r, "GET") {
 		return
 	}
-	m := &h.app.Gateway.Metrics
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	observability.Process(w)
+	if h.options.RuntimeMetrics != nil {
+		h.options.RuntimeMetrics(w)
+	}
+	h.duration.Write(w, "route_mind_request_duration_seconds")
+	h.admit.Write(w, "route_mind_admission_seconds")
+	h.processing.Write(w, "route_mind_gateway_processing_seconds")
+	h.ttft.Write(w, "route_mind_text_first_token_seconds")
+	fmt.Fprintln(w, "# TYPE route_mind_inference_requests_total counter")
+	for i, label := range outcomeLabels {
+		fmt.Fprintf(w, "route_mind_inference_requests_total{outcome=%q} %d\n", label, h.outcomes[i].Load())
+	}
+	fmt.Fprintf(w, "route_mind_active_requests %d\nroute_mind_active_streams %d\nroute_mind_http_5xx_total %d\nroute_mind_http_429_total %d\n", len(h.slots), h.streams.Load(), h.serverErrors.Load(), h.denials.Load())
+	m := &h.app.Gateway.Metrics
 	h.app.Gateway.WritePrometheus(w)
 	if h.options.CoordinationMetrics != nil {
 		h.options.CoordinationMetrics(w)
@@ -539,6 +620,11 @@ func (s *streamWriter) Write(b []byte) (int, error) {
 	n, e := s.w.Write(b)
 	if e == nil {
 		e = controller.Flush()
+		if e != nil {
+			if rw, ok := s.w.(*responseWriter); ok {
+				rw.deliveryFailed = true
+			}
+		}
 	}
 	return n, e
 }

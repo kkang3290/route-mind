@@ -361,6 +361,12 @@ type Page[T any] struct {
 	NextCursor string `json:"next_cursor,omitempty"`
 }
 type Session struct {
+	AnalysisDays int     `json:"analysis_days,omitempty"`
+	UserID       string  `json:"user_id,omitempty"`
+	Login        string  `json:"login,omitempty"`
+	Platform     bool    `json:"platform"`
+	Grants       []Grant `json:"grants,omitempty"`
+
 	ID        string    `json:"id"`
 	ExpiresAt time.Time `json:"expires_at"`
 	CSRFToken string    `json:"csrf_token,omitempty"`

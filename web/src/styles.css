@@ -5,3 +5,20 @@
 @media(max-width:760px){.app-shell{display:block}.sidebar{height:auto;position:relative;padding:16px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0;font-size:16px}.brand-mark{height:30px;width:30px;font-size:23px}.sidebar-caption,.sidebar-bottom{display:none}nav{display:flex;overflow-x:auto;gap:4px;margin-top:16px}nav a{white-space:nowrap;padding:8px 11px;font-size:12px}nav a>span{display:none}.topbar{height:52px;padding:0 20px}.topbar-right{gap:8px}.topbar-right>.muted{display:none}.page{padding:26px 18px}.page-header{align-items:flex-start;gap:14px;flex-direction:column;margin-bottom:24px}h1{font-size:25px}.filters{gap:10px}.filters>.muted{margin-left:0;width:100%;padding:0}.filters input{width:150px}.stats article{padding:18px 15px}.stats strong{font-size:25px}.stats small{font-size:9px}.panel-heading{padding:16px}th,td{padding:13px 16px}.table-scroll table{min-width:640px}.form-grid{grid-template-columns:1fr}.form-grid .full{grid-column:1}.modal{padding:22px}.login-card h1{font-size:34px}footer{padding:17px 20px}footer span{max-width:190px;text-align:right}.pagination{padding:12px 14px}.detail-grid dl{grid-template-columns:85px 1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 @media(forced-colors:active){.status,button,.panel,.stats{border:1px solid CanvasText}nav a.active{outline:2px solid Highlight}.brand-mark{border:1px solid CanvasText}}
+
+.work-stack{display:grid;min-width:0;grid-template-columns:minmax(0,1fr);gap:20px}
+.work-stack .panel,.work-stack .stats,.work-stack .filters{margin:0}
+.work-stack .panel .filters,.work-note{padding:18px 22px}
+.work-note{border-top:1px solid var(--line);font-size:13px;line-height:1.8;color:var(--secondary)}
+.usage-chart{height:310px;width:100%}
+.work-stack textarea{min-width:220px}
+.work-stack td{font-variant-numeric:tabular-nums}
+.sidebar{overflow-y:auto}
+.login-card .brand-mark{margin-bottom:20px}
+.login-card button:not(.primary){background:none;color:var(--accent);border:none}
+@media(max-width:760px){.usage-chart{height:235px}.work-stack .panel-heading{flex-wrap:wrap;gap:10px}.work-stack .filters{align-items:end}.sidebar{overflow-y:visible}}
+.work-access{font-size:13px;color:var(--secondary);padding:0 22px 18px;margin:0;overflow-wrap:anywhere}
+.report-meta{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.report-meta button{padding:7px 10px;font-size:12px}
+.report-filters label{flex:1 1 108px;min-width:0}
+.report-filters input,.report-filters select{width:100%;min-width:0}

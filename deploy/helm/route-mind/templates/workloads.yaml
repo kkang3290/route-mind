@@ -1,0 +1,140 @@
+{{- range $role,$limits := .Values.roles }}
+{{- $name := printf "%s-%s" $.Release.Name $role }}
+{{- $config := deepCopy $.Values.config }}
+{{- $_ := set $config "app" (dict "mode" "full" "role" $role "analytics" $.Values.analytics) }}
+{{- $_ := set $config.database "max_connections" $limits.connections }}
+{{- if eq $role "admin" }}
+{{- $_ := set $config "admin" (dict "enabled" true "origin" $.Values.origin "key_env" "ROUTE_MIND_ADMIN_KEY" "trusted_proxy_cidrs" $.Values.trustedProxyCIDRs) }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: {{ $name }}}
+data:
+  config.yaml: |
+{{ toYaml $config | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ $name }}}
+spec:
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: {{ $name }}}
+  template:
+    metadata:
+      labels: {app: {{ $name }}, component: {{ $role }}}
+      annotations:
+        checksum/config: {{ toJson $config | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ add $config.server.request_seconds 30 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: {{ $name }}}
+      containers:
+        - name: {{ $role }}
+          image: {{ $.Values.image | quote }}
+          args: ["serve","-conf","/config/config.yaml"]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: {{ $limits.cpu }}, memory: {{ $limits.memory }}}
+            limits: {memory: {{ $limits.memory }}}
+          envFrom:
+            - secretRef: {name: {{ default $.Values.existingSecret $limits.existingSecret }}}
+          env:
+            - {name: APP_ENV, value: production}
+            - {name: METRICS_ADDRESS, value: "0.0.0.0:9090"}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ $.Values.otelEndpoint | quote }}}
+            - {name: OTEL_TRACES_SAMPLER, value: parentbased_traceidratio}
+            - {name: OTEL_TRACES_SAMPLER_ARG, value: "0.05"}
+          ports:
+            - {name: http, containerPort: 8000}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            timeoutSeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: {{ $name }}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ $name }}}
+spec:
+  selector: {app: {{ $name }}}
+  ports:
+    - {name: http, port: 8000, targetPort: http}
+    - {name: metrics, port: 9090, targetPort: metrics}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: {{ $name }}}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: {{ $name }}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: {{ $name }}}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: {{ $name }}}
+  minReplicas: {{ $limits.min }}
+  maxReplicas: {{ $limits.max }}
+  behavior:
+    scaleDown: {stabilizationWindowSeconds: 300}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 65}
+    {{- if and $.Values.customMetrics (eq $role "inference") }}
+    - type: Pods
+      pods:
+        metric: {name: route_mind_active_requests}
+        target: {type: AverageValue, averageValue: "1700"}
+    {{- end }}
+{{- end }}
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "240"
+    nginx.ingress.kubernetes.io/proxy-next-upstream: "off"
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts: [{{ .Values.ingress.host | quote }}]
+      secretName: {{ .Values.ingress.tlsSecret }}
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+        {{- range $path,$role := dict "/admin" "admin" "/v1" "inference" }}
+          - path: {{ $path }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $.Release.Name }}-{{ $role }}
+                port: {name: http}
+        {{- end }}
+{{- end }}

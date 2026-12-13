@@ -1,0 +1,38 @@
+{{- if .Values.partitions.enabled }}
+{{- if not (regexMatch "^[a-z][a-z0-9_]{0,62}$" .Values.config.database.schema) }}
+{{- fail "invalid schema" }}
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: {{ .Release.Name }}-partitions}
+spec:
+  schedule: {{ .Values.partitions.schedule | quote }}
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 300
+      backoffLimit: 2
+      template:
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          containers:
+            - name: partition-manager
+              image: {{ .Values.partitions.image | quote }}
+              command: [psql]
+              args: ["-X","-v","ON_ERROR_STOP=1","-c","SELECT {{ .Values.config.database.schema }}.gateway_extend_partitions(3)"]
+              envFrom:
+                - secretRef: {name: {{ .Values.partitions.existingSecret }}}
+              env:
+                - name: PGOPTIONS
+                  value: "-c lock_timeout=3000 -c statement_timeout=120000"
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 70
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities: {drop: ["ALL"]}
+                seccompProfile: {type: RuntimeDefault}
+{{- end }}

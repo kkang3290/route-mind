@@ -5,115 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"regexp"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	cp "github.com/kkang3290/route-mind/internal/controlplane"
 	"github.com/kkang3290/route-mind/pkg/llm"
+	"go.opentelemetry.io/otel"
 )
 
-type accountCharge struct {
-	kind, id, metric string
-	window           time.Time
-	amount, limit    int64
-}
-
-func charges(scopes []cp.Scope, model string, now time.Time, request bool, tokens int64, cost *int64) ([]accountCharge, error) {
-	var all []accountCharge
-	minute := now.UTC().Truncate(time.Minute)
-	month := time.Date(now.UTC().Year(), now.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
-	for _, s := range scopes {
-		for _, leaf := range []bool{false, true} {
-			kind, id, limits := s.Kind, s.ID, s.Policy.Limits
-			if leaf {
-				kind += ":model"
-				id += "\x1f" + model
-				limits = s.Policy.Models[model]
-			}
-			if request {
-				all = append(all, accountCharge{kind, id, "requests", minute, 1, limits.RequestRPM})
-				continue
-			}
-			if cost == nil && limits.MonthlyBudgetMicros > 0 {
-				return nil, &llm.Error{Control: true, Code: "price_required", Message: "this route has no usable price for a monetary budget", Status: 503}
-			}
-			all = append(all, accountCharge{kind, id, "attempts", minute, 1, limits.AttemptRPM}, accountCharge{kind, id, "tokens", minute, tokens, limits.TPM})
-			amount := int64(0)
-			if cost != nil {
-				amount = *cost
-			}
-			all = append(all, accountCharge{kind, id, "cost", month, amount, limits.MonthlyBudgetMicros})
-		}
-	}
-	sort.Slice(all, func(i, j int) bool {
-		a, b := all[i], all[j]
-		if a.kind != b.kind {
-			return a.kind < b.kind
-		}
-		if a.id != b.id {
-			return a.id < b.id
-		}
-		if a.metric != b.metric {
-			return a.metric < b.metric
-		}
-		return a.window.Before(b.window)
-	})
-	return all, nil
-}
-func (m *Managed) charge(ctx context.Context, tx pgx.Tx, items []accountCharge, attemptID string) error {
-	// A monetary fence is independent of the calendar window. It serializes
-	// admission across midnight, before any per-window rows are locked.
-	for _, a := range items {
-		if a.metric == "cost" {
-			if _, e := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", m.schema+":money:"+a.kind+":"+a.id); e != nil {
-				return e
-			}
-		}
-	}
-	for _, a := range items {
-		_, e := tx.Exec(ctx, "INSERT INTO "+m.table("gateway_accounts")+" (scope_type,scope_id,metric,window_start) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", a.kind, a.id, a.metric, a.window)
-		if e != nil {
-			return e
-		}
-		var used, reserved int64
-		e = tx.QueryRow(ctx, "SELECT used,reserved FROM "+m.table("gateway_accounts")+" WHERE scope_type=$1 AND scope_id=$2 AND metric=$3 AND window_start=$4 FOR UPDATE", a.kind, a.id, a.metric, a.window).Scan(&used, &reserved)
-		if e != nil {
-			return e
-		}
-		carry := int64(0)
-		if a.metric == "cost" {
-			// Only unresolved reservations carry forward; verified prior-month expense
-			// belongs to its original month, not the new month's consumed amount.
-			if e = tx.QueryRow(ctx, "SELECT coalesce(sum(reserved),0)::bigint FROM "+m.table("gateway_accounts")+" WHERE scope_type=$1 AND scope_id=$2 AND metric='cost' AND window_start<>$3", a.kind, a.id, a.window).Scan(&carry); e != nil {
-				return e
-			}
-		}
-		if a.amount < 0 || carry < 0 || used > math.MaxInt64-reserved || used+reserved > math.MaxInt64-carry || used+reserved+carry > math.MaxInt64-a.amount {
-			return llm.Failure("budget_exhausted", "quota arithmetic limit reached", 429)
-		}
-		if a.limit > 0 && used+reserved+carry+a.amount > a.limit {
-			return &llm.Error{Control: true, Code: "budget_exhausted", Message: "a tenant, project, principal, key or model quota is exhausted", Status: 429, RetryAfter: "60"}
-		}
-		column := "reserved"
-		if attemptID == "" {
-			column = "used"
-		}
-		if _, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_accounts")+" SET "+column+"="+column+"+$5 WHERE scope_type=$1 AND scope_id=$2 AND metric=$3 AND window_start=$4", a.kind, a.id, a.metric, a.window, a.amount); e != nil {
-			return e
-		}
-		if attemptID != "" {
-			if _, e = tx.Exec(ctx, "INSERT INTO "+m.table("gateway_reservations")+" (attempt_id,scope_type,scope_id,metric,window_start,amount) VALUES($1,$2,$3,$4,$5,$6)", attemptID, a.kind, a.id, a.metric, a.window, a.amount); e != nil {
-				return e
-			}
-		}
-	}
-	return nil
-}
 func (m *Managed) StartRequest(parent context.Context, id cp.Identity, r cp.RequestStart) error {
+	parent, span := otel.Tracer("route-mind").Start(parent, "accounting.StartRequest")
+	defer span.End()
 	if r.ID == "" || len(r.ID) > 128 || r.Model == "" || r.Revision <= 0 || !r.Deadline.After(time.Now()) || r.Deadline.After(time.Now().Add(2*time.Hour)) {
 		return llm.Invalid("invalid inference request identity or deadline")
 	}
@@ -132,7 +37,9 @@ func (m *Managed) StartRequest(parent context.Context, id cp.Identity, r cp.Requ
 		var revision int64
 		var epoch string
 		var draining bool
-		if e = tx.QueryRow(ctx, "SELECT desired_revision,resource_epoch,draining FROM "+m.table("gateway_state")+" WHERE id=1 FOR SHARE").Scan(&revision, &epoch, &draining); e != nil {
+		var existing *string
+		var now time.Time
+		if e = tx.QueryRow(ctx, "SELECT desired_revision,resource_epoch,draining,clock_timestamp(),(SELECT key_id FROM "+m.table("gateway_requests")+" WHERE id=$1 AND started_at=(SELECT started_at FROM "+m.table("gateway_request_ids")+" WHERE id=$1)) FROM "+m.table("gateway_state")+" WHERE id=1 FOR SHARE", r.ID).Scan(&revision, &epoch, &draining, &now, &existing); e != nil {
 			return e
 		}
 		if draining || epoch != m.epoch {
@@ -141,26 +48,13 @@ func (m *Managed) StartRequest(parent context.Context, id cp.Identity, r cp.Requ
 		if revision != r.Revision {
 			return &llm.Error{Control: true, Code: "config_changed", Message: "configuration changed before request admission; retry with the same input", Status: 409}
 		}
-		var existing string
-		e = tx.QueryRow(ctx, "SELECT key_id FROM "+m.table("gateway_requests")+" WHERE id=$1", r.ID).Scan(&existing)
-		if e == nil {
-			if existing != fresh.Metadata.KeyID {
+		if existing != nil {
+			if *existing != fresh.Metadata.KeyID {
 				return llm.Failure("conflict", "request identity is already in use", 409)
 			}
 			return nil
 		}
-		if !errors.Is(e, pgx.ErrNoRows) {
-			return e
-		}
-		var now time.Time
-		if e = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); e != nil {
-			return e
-		}
-		items, e := charges(fresh.Scopes, r.Model, now, true, 0, nil)
-		if e != nil {
-			return e
-		}
-		if e = m.charge(ctx, tx, items, ""); e != nil {
+		if e = m.chargeRequest(ctx, tx, fresh.Scopes, r, now); e != nil {
 			return e
 		}
 		_, e = tx.Exec(ctx, "INSERT INTO "+m.table("gateway_requests")+" (id,tenant_id,project_id,principal_id,key_id,route,model,config_revision,run_id,stream,deadline_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)", r.ID, fresh.Metadata.TenantID, fresh.Metadata.ProjectID, fresh.Metadata.PrincipalID, fresh.Metadata.KeyID, r.Route, r.Model, r.Revision, r.RunID, r.Stream, r.Deadline)
@@ -170,7 +64,11 @@ func (m *Managed) StartRequest(parent context.Context, id cp.Identity, r cp.Requ
 func (m *Managed) EndRequest(parent context.Context, id string, r cp.RequestEnd) error {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
-	_, e := m.db.Exec(ctx, "UPDATE "+m.table("gateway_requests")+" SET status=$2,delivery=$3,http_status=$4,error_code=$5,ended_at=now() WHERE id=$1", id, r.Status, r.Delivery, r.HTTPStatus, r.ErrorCode)
+	_, e := m.db.Exec(ctx, `UPDATE `+m.table("gateway_requests")+`
+ SET status=$2,delivery=$3,http_status=$4,error_code=$5,ended_at=now(),
+     fact_revision=fact_revision+CASE WHEN status<>$2 THEN 1 ELSE 0 END
+ WHERE id=$1 AND (status IN ('running','unknown') OR
+   ($2='failed' AND $3='failed' AND status IN ('completed','cancelled','failed') AND delivery<>'failed'))`, id, r.Status, r.Delivery, r.HTTPStatus, r.ErrorCode)
 	return managedErr(e)
 }
 
@@ -188,6 +86,8 @@ func (m *Managed) lockAttempt(ctx context.Context, tx pgx.Tx, id string) error {
 var attemptIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (m *Managed) Prepare(parent context.Context, s llm.AttemptSpec) (llm.AttemptHandle, error) {
+	parent, span := otel.Tracer("route-mind").Start(parent, "accounting.Prepare")
+	defer span.End()
 	if !attemptIDPattern.MatchString(s.ID) || s.InputBytes < 0 || s.InputBytes > 2<<20 || s.MaxOutputTokens < 0 || s.MaxOutputTokens > 1<<24 || s.Metadata.KeyID == "" || s.Metadata.RequestID == "" {
 		return nil, llm.Invalid("invalid attempt contract")
 	}
@@ -223,7 +123,7 @@ func (m *Managed) Prepare(parent context.Context, s llm.AttemptSpec) (llm.Attemp
 			return e
 		}
 		var old []byte
-		e := tx.QueryRow(ctx, "SELECT spec FROM "+m.table("gateway_attempts")+" WHERE id=$1", s.ID).Scan(&old)
+		e := tx.QueryRow(ctx, "SELECT spec FROM "+m.table("gateway_attempts")+" WHERE id=$1 AND started_at=(SELECT started_at FROM "+m.table("gateway_attempt_ids")+" WHERE id=$1)", s.ID).Scan(&old)
 		encoded, _ := json.Marshal(s)
 		if e == nil {
 			var prior llm.AttemptSpec
@@ -245,17 +145,13 @@ func (m *Managed) Prepare(parent context.Context, s llm.AttemptSpec) (llm.Attemp
 		}
 		var principal, key string
 		var requestRevision int64
-		if e = tx.QueryRow(ctx, "SELECT principal_id,key_id,config_revision FROM "+m.table("gateway_requests")+" WHERE id=$1 AND status='running' AND deadline_at>clock_timestamp()", s.Metadata.RequestID).Scan(&principal, &key, &requestRevision); e != nil {
+		var now time.Time
+		if e = tx.QueryRow(ctx, "SELECT principal_id,key_id,config_revision,clock_timestamp() FROM "+m.table("gateway_requests")+" WHERE id=$1 AND status='running' AND deadline_at>clock_timestamp() FOR SHARE", s.Metadata.RequestID).Scan(&principal, &key, &requestRevision, &now); e != nil {
 			return e
 		}
 		if principal != id.Metadata.PrincipalID || key != id.Metadata.KeyID || requestRevision != s.Metadata.Revision {
 			return llm.Failure("permission_denied", "attempt does not belong to this accepted request", 403)
 		}
-		var now time.Time
-		if e = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); e != nil {
-			return e
-		}
-		items, e := charges(id.Scopes, s.Model, now, false, tokens, price)
 		// Convert the monotonic remaining duration to the database clock. Hosts
 		// need not have identical wall clocks for dispatch and reaping to agree.
 		remaining := time.Until(deadline)
@@ -263,14 +159,11 @@ func (m *Managed) Prepare(parent context.Context, s llm.AttemptSpec) (llm.Attemp
 			return llm.Failure("deadline_exceeded", "attempt deadline expired", 504)
 		}
 		deadline = now.Add(remaining)
-		if e != nil {
-			return e
-		}
 		// The attempt row precedes its FK-bound reservations, but both commit together.
 		if _, e = tx.Exec(ctx, "INSERT INTO "+m.table("gateway_attempts")+" (id,request_id,principal_id,run_id,operation_id,model,deployment,provider,resource,phase,config_revision,state,spec,estimated_tokens,reserved_cost_micros,deadline_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14,$15)", s.ID, s.Metadata.RequestID, s.Metadata.PrincipalID, s.Metadata.RunID, s.Metadata.OperationID, s.Model, s.Deployment.ID, s.Deployment.Provider, s.Deployment.Resource, s.Purpose, s.Metadata.Revision, encoded, tokens, price, deadline); e != nil {
 			return e
 		}
-		if e = m.charge(ctx, tx, items, s.ID); e != nil {
+		if e = m.reserveAttempt(ctx, tx, id.Scopes, s.ID, s.Model, now, tokens, price); e != nil {
 			return e
 		}
 		return m.ledger(ctx, tx, s.ID, "prepared", map[string]any{"estimated_tokens": tokens, "reserved_cost_micros": price, "estimator": estimate.Version, "estimated_input_tokens": estimate.InputTokens, "estimated_output_tokens": estimate.OutputTokens})
@@ -300,6 +193,8 @@ func (m *Managed) ledger(ctx context.Context, tx pgx.Tx, id, kind string, data a
 	return e
 }
 func (h *attemptHandle) Dispatch(parent context.Context) error {
+	parent, span := otel.Tracer("route-mind").Start(parent, "accounting.Dispatch")
+	defer span.End()
 	return h.store.tx(parent, func(ctx context.Context, tx pgx.Tx) error {
 		m := h.store
 		if e := m.lockAttempt(ctx, tx, h.id); e != nil {
@@ -354,6 +249,8 @@ func (h *attemptHandle) Abort(parent context.Context, cause error) error {
 	return e
 }
 func (h *attemptHandle) Finalize(parent context.Context, r llm.AttemptResult) error {
+	parent, span := otel.Tracer("route-mind").Start(parent, "accounting.Finalize")
+	defer span.End()
 	if !r.Dispatched || r.Usage.InputTokens < 0 || r.Usage.OutputTokens < 0 || r.Usage.InputTokens > 1<<40 || r.Usage.OutputTokens > 1<<40 {
 		return llm.Invalid("invalid attempt settlement")
 	}
@@ -410,7 +307,7 @@ func (m *Managed) finalize(ctx context.Context, tx pgx.Tx, a cp.AttemptRecord, r
 	}
 	return m.ledger(ctx, tx, a.ID, event, map[string]any{"usage": r.Usage, "cost_micros": cost, "state": state, "error_code": r.ErrorCode})
 }
-func (m *Managed) settle(ctx context.Context, tx pgx.Tx, a cp.AttemptRecord, usage llm.Usage, cost *int64, abort bool) error {
+func (m *Managed) settleLegacy(ctx context.Context, tx pgx.Tx, a cp.AttemptRecord, usage llm.Usage, cost *int64, abort bool) error {
 	type reservation struct {
 		kind, id, metric, state string
 		window                  time.Time
@@ -434,6 +331,18 @@ func (m *Managed) settle(ctx context.Context, tx pgx.Tx, a cp.AttemptRecord, usa
 	rows.Close()
 	if e != nil {
 		return e
+	}
+	if len(items) == 0 {
+		return errors.New("missing legacy reservation")
+	}
+	// Legacy attempts predate escrow. Recompute on the next admission
+	// before applying a potentially larger verified cost.
+	for _, v := range items {
+		if v.metric == "cost" && sharedScope(v.kind) && usage.Known && !abort {
+			if _, err := tx.Exec(ctx, "SELECT "+m.table("gateway_credit")+"($1,$2,$3,1::smallint,0,0)", v.kind, v.id, v.window); err != nil {
+				return err
+			}
+		}
 	}
 	for _, v := range items {
 		known := usage.Known || v.metric == "attempts" || abort
@@ -470,7 +379,7 @@ func (m *Managed) settle(ctx context.Context, tx pgx.Tx, a cp.AttemptRecord, usa
 				oldActual = *v.actual
 			}
 		}
-		_, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_accounts")+" SET reserved=reserved-$5,used=used-$6+$7 WHERE scope_type=$1 AND scope_id=$2 AND metric=$3 AND window_start=$4", v.kind, v.id, v.metric, v.window, released, oldActual, actual)
+		_, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_accounts")+" SET reserved=reserved-$5,used=used-$6+$7 WHERE scope_type=$1 AND scope_id=$2 AND metric=$3 AND window_start=$4 AND bucket=0", v.kind, v.id, v.metric, v.window, released, oldActual, actual)
 		if e != nil {
 			return e
 		}
@@ -509,7 +418,7 @@ func (m *Managed) Attempt(parent context.Context, id string) (cp.AttemptRecord, 
 	return m.attempt(ctx, m.db, id, false)
 }
 func (m *Managed) attempt(ctx context.Context, q rowQuery, id string, lock bool) (cp.AttemptRecord, error) {
-	query := "SELECT " + attemptColumns + " FROM " + m.table("gateway_attempts") + " WHERE id=$1"
+	query := "SELECT " + attemptColumns + " FROM " + m.table("gateway_attempts") + " WHERE id=$1 AND started_at=(SELECT started_at FROM " + m.table("gateway_attempt_ids") + " WHERE id=$1)"
 	if lock {
 		query += " FOR UPDATE"
 	}
@@ -520,12 +429,27 @@ func (m *Managed) attempt(ctx context.Context, q rowQuery, id string, lock bool)
 	return a, managedErr(e)
 }
 func (m *Managed) Reconcile(parent context.Context, id string, version int64, usage llm.Usage, reason, actor string) (cp.AttemptRecord, error) {
+	parent, span := otel.Tracer("route-mind").Start(parent, "accounting.Reconcile")
+	defer span.End()
 	if !usage.Known || len(reason) < 5 || len(reason) > 2000 {
 		return cp.AttemptRecord{}, llm.Invalid("verified usage and an evidence-based reason are required")
 	}
 	e := m.tx(parent, func(ctx context.Context, tx pgx.Tx) error {
 		if e := m.lockAttempt(ctx, tx, id); e != nil {
 			return e
+		}
+		// Both writers acquire the parent before the attempt. A correction
+		// cannot wait for a deleting transaction and then claim success.
+		var request string
+		err := tx.QueryRow(ctx, `SELECT r.id FROM `+m.table("gateway_requests")+` r
+ JOIN `+m.table("gateway_attempts")+` a ON a.request_id=r.id
+ WHERE a.id=$1 FOR SHARE OF r NOWAIT`, id).Scan(&request)
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "55P03") {
+			return llm.Failure("conflict", "request archived or being updated", 409)
+		}
+		if err != nil {
+			return err
 		}
 		a, e := m.attempt(ctx, tx, id, true)
 		if e != nil {

@@ -324,3 +324,42 @@ func TestAdminKeySecretIsOnlyReturnedOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminNormalSignInsDoNotConsumeFailureQuota(t *testing.T) {
+	h := adminFixture(t)
+	for range 12 {
+		adminLogin(t, h)
+	}
+}
+
+func TestProxyIdentityBoundary(t *testing.T) {
+	handler := adminFixture(t).(*adminHandler)
+	r := httptest.NewRequest("POST", "https://admin.example/", nil)
+	r.RemoteAddr = "10.0.0.1:1234"
+	r.Header.Set("X-Forwarded-For", "192.0.2.1, 192.0.2.3, 10.0.0.2")
+	if got := handler.clientAddress(r); got != "10.0.0.1" {
+		t.Fatalf("untrusted proxy: %s", got)
+	}
+	opts := handler.options
+	opts.Config.TrustedProxyCIDRs = []string{"10.0.0.0/24"}
+	trusted, err := NewAdmin(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := trusted.(*adminHandler).clientAddress(r); got != "192.0.2.3" {
+		t.Fatalf("wrong peer: %s", got)
+	}
+	opts.Config.TrustedProxyCIDRs = []string{"0.0.0.0/0"}
+	if _, err := NewAdmin(opts); err == nil {
+		t.Fatal("trusted every peer")
+	}
+}
+func TestAdminFailedLoginBudget(t *testing.T) {
+	h := adminFixture(t)
+	for i := 0; i < 11; i++ {
+		w := adminCall(h, "POST", "auth/login", `{"credential":"invalid"}`, "https://admin.example", "", nil)
+		if i < 10 && w.Code != 401 || i == 10 && w.Code != 429 {
+			t.Fatalf("attempt %d status %d", i, w.Code)
+		}
+	}
+}

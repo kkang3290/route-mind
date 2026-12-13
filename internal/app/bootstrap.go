@@ -19,6 +19,9 @@ func openPool(ctx context.Context, r *config.Runtime) (*pgxpool.Pool, error) {
 	if e != nil {
 		return nil, errors.New("invalid database connection configuration")
 	}
+	if r.Config.App.Analytics {
+		db.ConnConfig.RuntimeParams["route_mind.analytics"] = "on"
+	}
 	db.MaxConns = r.Config.Database.MaxConnections
 	db.MinConns = 0
 	db.ConnConfig.ConnectTimeout = 5 * time.Second

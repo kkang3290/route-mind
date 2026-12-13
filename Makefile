@@ -74,3 +74,7 @@ migrate-down:
 	$(GO) run ./cmd/migrate down --steps=$(STEPS) --ack-data-loss
 vuln:
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) $(GO_PACKAGES)
+
+.PHONY: capacity
+capacity:
+	$(GO) test -count=1 -timeout 0 -v -tags=integration,redis_integration,capacity -run '^TestMixedCapacity$$' ./internal/app

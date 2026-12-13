@@ -9,7 +9,20 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.gateway_instances, public.gateway_requests, public.gateway_attempts,
   public.gateway_accounts, public.gateway_reservations, public.gateway_ledger,
   public.gateway_sessions, public.gateway_login_attempts, public.gateway_audit,
-  public.gateway_usage_daily TO route_mind_app;
+  public.gateway_usage_daily,
+  public.gateway_users,
+  public.gateway_roles,
+  public.gateway_groups,
+  public.gateway_members,
+  public.gateway_bindings,
+  public.gateway_invitations,
+  public.gateway_request_ids, public.gateway_attempt_ids,
+  public.gateway_holds, public.gateway_budget_credits,
+  public.gateway_exports,
+  public.gateway_outbox,
+  public.gateway_minute_accounts, public.gateway_outbox_quarantine,
+  public.gateway_run_slots TO route_mind_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO route_mind_app;
 GRANT SELECT ON TABLE public.schema_migrations TO route_mind_app;
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.schema_migrations FROM route_mind_app;
+GRANT SELECT ON public.gateway_facts, public.gateway_delivery_facts TO route_mind_app;

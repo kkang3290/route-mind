@@ -2,6 +2,8 @@
 
 基于 **Go Kratos** 的 LLM Gateway + 可复用多步 Agent 框架。
 
+[多租户部署与容量验证](docs/production.md) 介绍 React 个人工作台、用户组和角色授权、按项目查询费用与活跃用户、ClickHouse、监控面板，以及 Helm 分角色部署。百万注册用户是测试数据规模，持续吞吐与长连接容量需要按部署环境验收。
+
 - **协议与 Provider 解耦**：OpenAI Chat Completions / Anthropic Messages，支持文本、工具和真正的 SSE 增量；两种北向格式均可调用任一种上游。
 - **显式模型直连 / `auto` Agent**：决策器每步重新选择 `work` 或 `respond` 及具体模型，后一步看到前一步观察，不只是请求入口的一次分类。
 - **可替换决策器**：`pkg/agent.Decider`，内置 LLMDecider 和受约束 RuleDecider fallback；可从外部 Go 程序直接使用 Provider、Gateway、Engine。
@@ -18,7 +20,7 @@
 
 ## 快速开始：完全本地演示
 
-需要 Go **1.26.11+**、Node **24.14.1** / npm **11.11.0**（构建 React）、Docker Compose、curl；示例中的可选 JSON 提取使用 Python 3。`go.mod` 固定修复过安全问题的工具链。无需 kratos CLI、protoc、psql 或外部 Provider 密钥。
+需要 Go **1.26.12+**、Node **24.14.1** / npm **11.11.0**（构建 React）、Docker Compose、curl；示例中的可选 JSON 提取使用 Python 3。`go.mod` 固定修复过安全问题的工具链。无需 kratos CLI、protoc、psql 或外部 Provider 密钥。
 
 ### 1. 配置开发凭据并启动 PostgreSQL
 

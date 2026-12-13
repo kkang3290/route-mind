@@ -68,8 +68,8 @@ func fixture(t *testing.T, override ...config.Server) (http.Handler, *atomic.Int
 	}
 	return h, calls
 }
-func post(h http.Handler, path, body, key string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", path, strings.NewReader(body))
+func postChat(h http.Handler, body, key string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		r.Header.Set("Authorization", "Bearer "+key)
@@ -81,11 +81,11 @@ func post(h http.Handler, path, body, key string) *httptest.ResponseRecorder {
 func TestPrincipalRateLimitRejectsBeforeAnyAdditionalUpstream(t *testing.T) {
 	h, calls := fixture(t, config.Server{Address: "127.0.0.1:0", RatePerMinute: 1, Burst: 1})
 	body := `{"model":"small","messages":[{"role":"user","content":"hi"}]}`
-	first := post(h, "/v1/chat/completions", body, "gateway-test-key")
+	first := postChat(h, body, "gateway-test-key")
 	if first.Code != 200 {
 		t.Fatal(first.Body)
 	}
-	second := post(h, "/v1/chat/completions", body, "gateway-test-key")
+	second := postChat(h, body, "gateway-test-key")
 	if second.Code != 429 || second.Header().Get("Retry-After") == "" || calls.Load() != 1 {
 		t.Fatalf("status=%d calls=%d", second.Code, calls.Load())
 	}
@@ -118,7 +118,7 @@ func TestRequestDeadlineInterruptsAnIncompleteBody(t *testing.T) {
 func TestRawKratosRoutesAuthenticateBeforeUpstream(t *testing.T) {
 	h, c := fixture(t)
 	for _, key := range []string{"", "wrong"} {
-		w := post(h, "/v1/chat/completions", `{"model":"small","messages":[{"role":"user","content":"hi"}]}`, key)
+		w := postChat(h, `{"model":"small","messages":[{"role":"user","content":"hi"}]}`, key)
 		if w.Code != 401 || c.Load() != 0 || w.Header().Get("X-Request-ID") == "" {
 			t.Fatalf("status=%d calls=%d", w.Code, c.Load())
 		}
@@ -169,7 +169,7 @@ func TestModelPolicyBodyBoundsAndUnknownFieldsBeforeCalling(t *testing.T) {
 		body   string
 		status int
 	}{{`{"model":"secret","messages":[{"role":"user","content":"hi"}]}`, 403}, {`{"model":"small","messages":[{"role":"user","content":"hi"}],"thinking":true}`, 400}, {`{"model":"small","messages":[{"role":"user","content":"` + strings.Repeat("x", 5000) + `"}]}`, 413}} {
-		w := post(h, "/v1/chat/completions", tc.body, "gateway-test-key")
+		w := postChat(h, tc.body, "gateway-test-key")
 		if w.Code != tc.status || c.Load() != 0 {
 			t.Fatalf("status=%d want=%d calls=%d", w.Code, tc.status, c.Load())
 		}

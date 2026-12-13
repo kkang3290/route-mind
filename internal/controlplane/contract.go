@@ -88,7 +88,7 @@ func AdminContract() map[string]any {
 			return map[string]any{}
 		}
 	}
-	for _, v := range []any{Entity{}, EntityInput{}, KeyInfo{}, KeyInput{}, KeyCreated{}, Document{}, Revision{}, State{}, UsageReport{}, RequestRecord{}, AttemptRecord{}, Session{}, PolicyRecord{}, ModelDraftInput{}, DeploymentDraftInput{}, PriceDraftInput{}, Policy{}, Instance{}, AuditEvent{}, Connection{}, QuotaResource{}, LedgerEvent{}} {
+	for _, v := range []any{Analysis{}, Export{}, Report{}, Invitation{}, InviteResult{}, Role{}, Group{}, ProjectView{}, WorkspaceAction{}, Member{}, LoginInput{}, PersonalKey{}, Entity{}, EntityInput{}, KeyInfo{}, KeyInput{}, KeyCreated{}, Document{}, Revision{}, State{}, UsageReport{}, RequestRecord{}, AttemptRecord{}, Session{}, PolicyRecord{}, ModelDraftInput{}, DeploymentDraftInput{}, PriceDraftInput{}, Policy{}, Instance{}, AuditEvent{}, Connection{}, QuotaResource{}, LedgerEvent{}} {
 		shape(reflect.TypeOf(v))
 	}
 	ref := func(name string) map[string]any { return map[string]any{"$ref": "#/components/schemas/" + name} }
@@ -112,10 +112,21 @@ func AdminContract() map[string]any {
 			parameters = append(parameters, map[string]any{"name": key[1], "in": "path", "required": true, "schema": map[string]any{"type": "string"}})
 		}
 		if method == "get" {
-			for _, key := range []string{"cursor", "limit", "project_id", "model", "state", "request_id", "from", "to"} {
+			keys := []string{"cursor", "limit", "project_id", "model", "state", "request_id", "from", "to"}
+			switch path {
+			case "/analytics", "/me/usage":
+				keys = []string{"project_id", "group_id", "user_id", "model", "provider", "deployment", "days", "dimension"}
+			case "/reports":
+				keys = []string{"id"}
+			case "/me/quota":
+				keys = []string{"group_id"}
+			case "/users":
+				keys = []string{"project_id", "group_id", "cursor", "search"}
+			}
+			for _, key := range keys {
 				parameters = append(parameters, map[string]any{"name": key, "in": "query", "schema": map[string]any{"type": "string"}})
 			}
-		} else if path != "/auth/login" {
+		} else if path != "/auth/login" && path != "/auth/activate" {
 			parameters = append(parameters, map[string]any{"name": "X-CSRF-Token", "in": "header", "required": true, "schema": map[string]any{"type": "string"}})
 		}
 		responses := map[string]any{status: map[string]any{"description": "Success", "content": map[string]any{"application/json": map[string]any{"schema": response}}}, "default": map[string]any{"description": "Error: non-success HTTP status with error.code and error.message", "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": "object", "properties": map[string]any{"error": map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}, "message": map[string]any{"type": "string"}}}}}}}}}
@@ -123,7 +134,7 @@ func AdminContract() map[string]any {
 			responses[status] = map[string]any{"description": "No content"}
 		}
 		op := map[string]any{"parameters": parameters, "responses": responses, "security": []any{map[string]any{"adminSession": []string{}}}}
-		if path == "/auth/login" {
+		if path == "/auth/login" || path == "/auth/activate" {
 			op["security"] = []any{}
 		}
 		if body != nil {
@@ -141,7 +152,25 @@ func AdminContract() map[string]any {
 	}
 	integer := map[string]any{"type": "integer", "minimum": 1}
 	text := map[string]any{"type": "string"}
-	add("/auth/login", "post", "200", envelope(ref("Session")), object(map[string]any{"credential": text}))
+	add("/auth/login", "post", "200", envelope(ref("Session")), ref("LoginInput"))
+	add("/auth/activate", "post", "204", map[string]any{}, object(map[string]any{"token": text, "password": text}))
+	for path, kind := range map[string]string{"me/projects": "ProjectView", "groups": "Group", "roles": "Role", "users": "Member", "me/keys": "KeyInfo", "me/audit": "AuditEvent"} {
+		add("/"+path, "get", "200", page(kind), nil)
+	}
+	for path, kind := range map[string]string{"invitations": "Invitation", "users/status": "WorkspaceAction", "users/reset": "WorkspaceAction"} {
+		add("/"+path, "post", "200", envelope(ref("InviteResult")), ref(kind))
+	}
+	for path, kind := range map[string]string{"groups": "Group", "roles": "Role"} {
+		add("/"+path, "post", "200", envelope(ref(kind)), ref(kind))
+	}
+	add("/users/remove", "post", "200", envelope(ref("InviteResult")), object(map[string]any{"id": text, "group_id": text, "principal_id": text}))
+	add("/me/keys", "post", "200", envelope(ref("KeyCreated")), ref("PersonalKey"))
+	add("/me/revoke", "post", "204", map[string]any{}, ref("WorkspaceAction"))
+	add("/me/quota", "get", "200", envelope(ref("PolicyRecord")), nil)
+	add("/me/usage", "get", "200", envelope(ref("Report")), nil)
+	add("/analytics", "get", "200", envelope(ref("Report")), nil)
+	add("/reports", "post", "200", envelope(ref("Export")), ref("Analysis"))
+	add("/reports", "get", "200", envelope(ref("Export")), nil)
 	add("/auth/session", "get", "200", envelope(ref("Session")), nil)
 	add("/auth/logout", "post", "204", map[string]any{}, nil)
 	for _, kind := range []string{"tenants", "projects", "principals"} {

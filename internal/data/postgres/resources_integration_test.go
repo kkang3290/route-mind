@@ -25,7 +25,7 @@ func TestResourceInstallationRequiresDrainedStoppedReplicasAndPreservesHolds(t *
 	if _, err = next.InstallResourceEpoch(ctx, state.Revision, "fixture-epoch", "operator"); err == nil {
 		t.Fatal("installed without drain")
 	}
-	c, spec := startAttempt(t, old, id, 1)
+	c, spec := startAttempt(t, old, id)
 	hold, err := old.Prepare(c, spec)
 	if err != nil {
 		t.Fatal(err)

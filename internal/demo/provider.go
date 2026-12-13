@@ -7,13 +7,17 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/kkang3290/route-mind/pkg/agent"
 	"github.com/kkang3290/route-mind/pkg/llm"
 	"github.com/kkang3290/route-mind/pkg/llm/protocol"
 )
 
-func Handler() http.Handler {
+func Handler() http.Handler { return PacedHandler(0) }
+
+// PacedHandler spreads a simulated stream across duration, honoring disconnects.
+func PacedHandler(duration time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && r.URL.Path == "/healthz" {
 			w.WriteHeader(200)
@@ -186,7 +190,15 @@ func Handler() http.Handler {
 		encoder := protocol.NewEncoder(f, w, out.ID, req.Model, true)
 		for _, block := range out.Content {
 			if block.Type == "text" {
-				for _, part := range strings.Fields(block.Text) {
+				parts := strings.Fields(block.Text)
+				for i, part := range parts {
+					if duration > 0 && i > 0 {
+						select {
+						case <-r.Context().Done():
+							return
+						case <-time.After(duration / time.Duration(len(parts)-1)):
+						}
+					}
 					if e = encoder.Event(llm.Event{Type: "text_delta", Text: part + " "}); e != nil {
 						return
 					}

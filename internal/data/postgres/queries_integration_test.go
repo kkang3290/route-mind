@@ -28,7 +28,7 @@ func TestManagedProjectFilterUsesProjectIdentityNotTenantParent(t *testing.T) {
 func TestManagedUsageSeparatesUnknownUnpricedAndKnownCosts(t *testing.T) {
 	m, id := managed(t)
 	for i := range 3 {
-		ctx, s := startAttempt(t, m, id, 1)
+		ctx, s := startAttempt(t, m, id)
 		if i == 2 {
 			s.Deployment.Price = nil
 		}
@@ -50,7 +50,7 @@ func TestManagedUsageSeparatesUnknownUnpricedAndKnownCosts(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	ctx, _ := startAttempt(t, m, id, 1)
+	ctx, _ := startAttempt(t, m, id)
 	report, e := m.Usage(ctx, cp.Query{})
 	if e != nil {
 		t.Fatal(e)

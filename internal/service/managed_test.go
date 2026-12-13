@@ -92,6 +92,14 @@ func TestManagedInterruptedStreamRecordsDeliveryFailure(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer dynamic-key")
 	r.Header.Set("Content-Type", "application/json")
 	h.ServeHTTP(brokenDelivery{httptest.NewRecorder()}, r)
+	metrics := httptest.NewRecorder()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/healthz", nil))
+	get := httptest.NewRequest("GET", "/metrics", nil)
+	get.Header.Set("Authorization", "Bearer dynamic-key")
+	h.ServeHTTP(metrics, get)
+	if !strings.Contains(metrics.Body.String(), `route_mind_inference_requests_total{outcome="delivery_failed"} 1`) {
+		t.Error("missing terminal delivery metric")
+	}
 	if m.end.Delivery != "failed" || m.end.Status != "failed" {
 		t.Fatalf("interrupted stream reported as delivered: %+v", m.end)
 	}

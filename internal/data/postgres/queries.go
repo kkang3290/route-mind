@@ -5,12 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	cp "github.com/kkang3290/route-mind/internal/controlplane"
 	"github.com/kkang3290/route-mind/pkg/llm"
 )
@@ -317,7 +317,7 @@ func (m *Managed) AuditEvents(parent context.Context, q cp.Query) (cp.Page[cp.Au
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	rows, e := m.db.Query(ctx, "SELECT id,actor,action,target,data,created_at FROM "+m.table("gateway_audit")+" WHERE id<$1 AND created_at>=$2 AND created_at<$3 ORDER BY id DESC LIMIT $4", cursor, from, to, limit+1)
+	rows, e := m.db.Query(ctx, "SELECT id,actor,action,target,data,created_at FROM "+m.table("gateway_audit")+" WHERE id<$1 AND created_at>=$2 AND created_at<$3 AND ($5='' OR project_id=$5) ORDER BY id DESC LIMIT $4", cursor, from, to, limit+1, q.ProjectID)
 	if e != nil {
 		return out, managedErr(e)
 	}

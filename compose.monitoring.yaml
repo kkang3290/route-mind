@@ -1,0 +1,52 @@
+# Development overlay. The gateway runs on the host and exposes a private
+# bearer-authenticated metrics listener reachable from Docker.
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8-alpine
+    environment:
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD}
+    ports: ["127.0.0.1:58123:8123"]
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./deploy/clickhouse.sql:/docker-entrypoint-initdb.d/10-facts.sql:ro
+  prometheus:
+    image: prom/prometheus:v3.4.2
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:59090:9090"]
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+    secrets: [metrics_token]
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports: ["127.0.0.1:59093:9093"]
+    volumes: ["./deploy/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.128.0
+    command: ["--config=/etc/otelcol.yaml"]
+    volumes:
+      - ./deploy/monitoring/otel.yaml:/etc/otelcol.yaml:ro
+      - ./var/route-mind-logs:/var/log/route-mind:ro
+    ports: ["127.0.0.1:54318:4318"]
+  tempo:
+    image: grafana/tempo:2.8.0
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes: ["./deploy/monitoring/tempo.yaml:/etc/tempo.yaml:ro"]
+  loki:
+    image: grafana/loki:3.5.1
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+  grafana:
+    image: grafana/grafana:12.0.2
+    ports: ["127.0.0.1:53000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?set GRAFANA_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/monitoring/datasources.yaml:/etc/grafana/provisioning/datasources/route-mind.yaml:ro
+      - ./deploy/monitoring/dashboard.yaml:/etc/grafana/provisioning/dashboards/route-mind.yaml:ro
+      - ./deploy/monitoring/overview.json:/etc/grafana/dashboards/overview.json:ro
+secrets:
+  metrics_token:
+    environment: METRICS_TOKEN
+volumes:
+  clickhouse-data:

@@ -11,7 +11,7 @@ import (
 
 func TestManagedLivePolicyCASPreservesAlreadyConsumedBudget(t *testing.T) {
 	m, id := managed(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, s)
 	if e != nil {
 		t.Fatal(e)
@@ -33,7 +33,7 @@ func TestManagedLivePolicyCASPreservesAlreadyConsumedBudget(t *testing.T) {
 	if _, e = m.UpdatePolicy(ctx, "projects", "default", old.Revision, cp.Policy{}, "admin"); e == nil || llm.AsError(e).Status != 409 {
 		t.Fatalf("stale policy overwrote update: %v", e)
 	}
-	ctx, s = startAttempt(t, m, id, 1)
+	ctx, s = startAttempt(t, m, id)
 	if _, e = m.Prepare(ctx, s); e == nil || llm.AsError(e).Status != 429 {
 		t.Fatalf("policy reset consumed budget: %v", e)
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -18,7 +19,7 @@ type AttemptTrace struct {
 	Dispatched, UsageKnown, DeliveryFailed                                                                            bool
 }
 type spanKey struct{}
-type outboundSpan struct{ trace, span string }
+type outboundSpan struct{ trace, span, flags string }
 
 // TraceParent returns only gateway-generated W3C identifiers, never client input.
 func TraceParent(ctx context.Context) string {
@@ -26,7 +27,7 @@ func TraceParent(ctx context.Context) string {
 	if v.trace == "" {
 		return ""
 	}
-	return "00-" + v.trace + "-" + v.span + "-01"
+	return "00-" + v.trace + "-" + v.span + "-" + v.flags
 }
 func traceID(id string) string {
 	b, e := hex.DecodeString(id)
@@ -159,4 +160,46 @@ func (g *Gateway) WritePrometheus(w io.Writer) {
 		}
 		_, _ = fmt.Fprintf(w, "route_mind_attempt_cancellations_total{%s} %d\nroute_mind_attempt_stream_interruptions_total{%s} %d\nroute_mind_output_rate_tokens_total{%s} %d\nroute_mind_output_rate_seconds_total{%s} %g\n", labels, v.Cancelled, labels, v.Interrupted, labels, v.OutputTokens, labels, v.OutputSeconds)
 	}
+}
+
+// ProviderClock measures the union of time inside provider invocations for a
+// request, including streaming callbacks. Parallel calls cannot double-count.
+type ProviderClock struct {
+	mu      sync.Mutex
+	active  int
+	started time.Time
+	elapsed time.Duration
+	failed  bool
+}
+type providerClockKey struct{}
+
+func WithProviderClock(ctx context.Context) (context.Context, *ProviderClock) {
+	c := new(ProviderClock)
+	return context.WithValue(ctx, providerClockKey{}, c), c
+}
+func (c *ProviderClock) start() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == 0 {
+		c.started = time.Now()
+	}
+	c.active++
+}
+func (c *ProviderClock) finish(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failed = err != nil
+	c.active--
+	if c.active == 0 {
+		c.elapsed += time.Since(c.started)
+	}
+}
+func (c *ProviderClock) Snapshot() (elapsed time.Duration, lastFailed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elapsed = c.elapsed
+	if c.active > 0 {
+		elapsed += time.Since(c.started)
+	}
+	return elapsed, c.failed
 }

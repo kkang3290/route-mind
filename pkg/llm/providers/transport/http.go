@@ -67,7 +67,8 @@ func New(format string, o Options) (*Client, error) {
 		tr.DialContext = (&net.Dialer{Timeout: o.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
 		tr.TLSHandshakeTimeout = o.ConnectTimeout
 		tr.ResponseHeaderTimeout = o.HeaderTimeout
-		tr.MaxIdleConnsPerHost = 16
+		tr.MaxIdleConns = 256
+		tr.MaxIdleConnsPerHost = 128
 		client.Transport = tr
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

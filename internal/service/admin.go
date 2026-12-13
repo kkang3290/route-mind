@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -18,11 +19,15 @@ import (
 )
 
 type AdminOptions struct {
+	Limiter interface {
+		LoginFailures(context.Context, string, int, bool) error
+	}
 	Store      *postgres.Managed
 	Config     config.Admin
 	Credential string
 }
 type adminHandler struct {
+	proxies                             []netip.Prefix
 	options                             AdminOptions
 	host, cookieName, cookiePath, epoch string
 	secure                              bool
@@ -49,7 +54,14 @@ func NewAdmin(o AdminOptions) (http.Handler, error) {
 		name = "route_mind_admin_dev"
 		path = "/admin/"
 	}
-	return &adminHandler{options: o, host: u.Host, cookieName: name, cookiePath: path, secure: secure, epoch: cp.Digest(o.Credential), slots: make(chan struct{}, 32)}, nil
+	proxies, err := o.Config.ProxyNetworks()
+	if err != nil {
+		return nil, err
+	}
+	if o.Limiter == nil {
+		o.Limiter = o.Store
+	}
+	return &adminHandler{proxies: proxies, options: o, host: u.Host, cookieName: name, cookiePath: path, secure: secure, epoch: cp.Digest(o.Credential), slots: make(chan struct{}, 32)}, nil
 }
 func (h *adminHandler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	w := &responseWriter{ResponseWriter: raw}
@@ -89,7 +101,7 @@ func (h *adminHandler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 	path := strings.TrimPrefix(r.URL.Path, "/admin/api/v1/")
-	if path == "auth/login" {
+	if path == "auth/login" || path == "auth/activate" {
 		h.login(w, r)
 		return
 	}
@@ -129,32 +141,102 @@ func (h *adminHandler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
-	h.resource(w, r, path, session.ID)
+	if h.workspace(w, r, path, session) {
+		return
+	}
+	if !session.Platform {
+		writeError(w, "openai", llm.Failure("permission_denied", "需要平台管理权限", 403))
+		return
+	}
+	actor := session.UserID
+	if actor == "" {
+		actor = session.ID
+	}
+	h.resource(w, r, path, actor)
 }
 func (h *adminHandler) login(w http.ResponseWriter, r *http.Request) {
 	if !method(w, r, "POST") {
 		return
 	}
-	ip, _, e := net.SplitHostPort(r.RemoteAddr)
-	if e != nil {
-		ip = "unknown"
+	ip := h.clientAddress(r)
+	// Only invalid credentials consume quota. In-flight password work has
+	// separate per-process concurrency limits (admin slots and hash slots).
+	network := cp.Digest("network:" + ip)
+	account := ""
+	check := func(scope string, limit int) bool {
+		if err := h.options.Limiter.LoginFailures(r.Context(), scope, limit, false); err != nil {
+			writeError(w, "openai", err)
+			return false
+		}
+		return true
 	}
-	if e = h.options.Store.AllowLogin(r.Context(), cp.Digest(ip)); e != nil {
-		writeError(w, "openai", e)
+	reject := func(cause error) {
+		c, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
+		defer cancel()
+		if e := h.options.Limiter.LoginFailures(c, network, 900, true); e != nil {
+			cause = e
+		}
+		if account != "" {
+			if e := h.options.Limiter.LoginFailures(c, account, 10, true); e != nil {
+				cause = e
+			}
+		}
+		writeError(w, "openai", cause)
+	}
+	if !check(network, 900) {
 		return
 	}
-	var in struct {
-		Credential string `json:"credential"`
+	if strings.HasSuffix(r.URL.Path, "/auth/activate") {
+		var in struct {
+			Token    string `json:"token"`
+			Password string `json:"password"`
+		}
+		if !adminDecode(w, r, &in, 16384) {
+			return
+		}
+		if err := h.options.Store.Activate(r.Context(), in.Token, in.Password); err != nil {
+			if llm.AsError(err).Status == 400 {
+				reject(err)
+			} else {
+				writeError(w, "openai", err)
+			}
+			return
+		}
+		w.WriteHeader(204)
+		return
 	}
+	var in cp.LoginInput
 	if !adminDecode(w, r, &in, 16384) {
 		return
 	}
-	actual, want := sha256.Sum256([]byte(in.Credential)), sha256.Sum256([]byte(h.options.Credential))
-	if subtle.ConstantTimeCompare(actual[:], want[:]) != 1 {
-		writeError(w, "openai", llm.Failure("unauthorized", "invalid admin credential", 401))
-		return
+	var uid, hash string
+	var e error
+	if in.Login != "" {
+		account = cp.Digest("account:" + strings.ToLower(strings.TrimSpace(in.Login)))
+		if !check(account, 10) {
+			return
+		}
+		uid, hash, e = h.options.Store.VerifyPassword(r.Context(), in.Login, in.Credential)
+		if e != nil {
+			if llm.AsError(e).Status == 401 {
+				reject(e)
+			} else {
+				writeError(w, "openai", e)
+			}
+			return
+		}
+	} else {
+		account = cp.Digest("bootstrap:" + ip)
+		if !check(account, 10) {
+			return
+		}
+		actual, want := sha256.Sum256([]byte(in.Credential)), sha256.Sum256([]byte(h.options.Credential))
+		if subtle.ConstantTimeCompare(actual[:], want[:]) != 1 {
+			reject(llm.Failure("unauthorized", "invalid admin credential", 401))
+			return
+		}
 	}
-	token, s, e := h.options.Store.CreateSession(r.Context(), h.epoch, time.Duration(h.options.Config.SessionSeconds)*time.Second, time.Duration(h.options.Config.IdleSeconds)*time.Second)
+	token, s, e := h.options.Store.LoginSession(r.Context(), h.epoch, time.Duration(h.options.Config.SessionSeconds)*time.Second, time.Duration(h.options.Config.IdleSeconds)*time.Second, uid, hash)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
@@ -386,4 +468,34 @@ func (h *adminHandler) resource(w http.ResponseWriter, r *http.Request, path, ac
 		return
 	}
 	writeError(w, "openai", llm.Failure("not_found", "admin route not found", 404))
+}
+
+// Walk the proxy chain from the TCP peer. Stop at the first untrusted hop;
+// an untrusted caller cannot supply its own rate-limit identity.
+func (h *adminHandler) clientAddress(r *http.Request) string {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return "unknown"
+	}
+	ip := peer.Addr().Unmap()
+	trusted := func(ip netip.Addr) bool {
+		for _, p := range h.proxies {
+			if p.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	if !trusted(ip) {
+		return ip.String()
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0 && trusted(ip); i-- {
+		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil || hop.Zone() != "" {
+			return peer.Addr().Unmap().String()
+		}
+		ip = hop.Unmap()
+	}
+	return ip.String()
 }

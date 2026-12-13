@@ -38,7 +38,7 @@ func managedFixture(t *testing.T) (*postgres.Managed, controlplane.Identity, *pg
 	}
 	return m, id, pool, schema
 }
-func startAttempt(t *testing.T, m *postgres.Managed, id controlplane.Identity, input int) (context.Context, llm.AttemptSpec) {
+func startAttempt(t *testing.T, m *postgres.Managed, id controlplane.Identity) (context.Context, llm.AttemptSpec) {
 	t.Helper()
 	ctx := context.Background()
 	state, e := m.Current(ctx)
@@ -53,11 +53,11 @@ func startAttempt(t *testing.T, m *postgres.Managed, id controlplane.Identity, i
 	md.RequestID = r.ID
 	md.Revision = r.Revision
 	ctx = llm.WithCallMetadata(ctx, md)
-	return ctx, llm.AttemptSpec{ID: llm.NewAttemptID(), Metadata: md, Model: "small", Deployment: llm.Deployment{ID: "small@p", Provider: "p", Resource: "p", Upstream: "native", Price: &llm.Price{Version: "v1", InputMicros: 1000000, OutputMicros: 1000000}}, Purpose: "direct", InputBytes: input, MaxOutputTokens: 1, StartedAt: time.Now()}
+	return ctx, llm.AttemptSpec{ID: llm.NewAttemptID(), Metadata: md, Model: "small", Deployment: llm.Deployment{ID: "small@p", Provider: "p", Resource: "p", Upstream: "native", Price: &llm.Price{Version: "v1", InputMicros: 1000000, OutputMicros: 1000000}}, Purpose: "direct", InputBytes: 1, MaxOutputTokens: 1, StartedAt: time.Now()}
 }
 func TestManagedRejectsMalformedAttemptIDBeforeDatabaseMutation(t *testing.T) {
 	m, id, pool, _ := managedFixture(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	pool.Close() // Invalid IDs must be rejected even when storage cannot be used.
 	s.ID = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 	if _, e := m.Prepare(ctx, s); e == nil || llm.AsError(e).Status != 400 {
@@ -120,7 +120,7 @@ func TestManagedUsesVersionedPluggableEstimatorForTokensAndMoney(t *testing.T) {
 	if _, e = m.UpdatePolicy(ctx, "projects", "default", 1, controlplane.Policy{Limits: controlplane.Limits{MonthlyBudgetMicros: 8}}, "operator"); e != nil {
 		t.Fatal(e)
 	}
-	c, s := startAttempt(t, m, id, 1)
+	c, s := startAttempt(t, m, id)
 	if _, e = m.Prepare(c, s); e != nil {
 		t.Fatalf("custom estimate ignored: %v", e)
 	}
@@ -140,7 +140,7 @@ func TestManagedInvalidEstimatorCannotReachStorage(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	pool.Close()
 	if _, e = m.Prepare(ctx, s); e == nil || llm.AsError(e).Status != 400 {
 		t.Fatalf("invalid estimate reached storage: %v", e)
@@ -149,7 +149,7 @@ func TestManagedInvalidEstimatorCannotReachStorage(t *testing.T) {
 
 func TestManagedReservationSettlementIsIdempotentAndRetainsUnknown(t *testing.T) {
 	m, id := managed(t)
-	ctx, spec := startAttempt(t, m, id, 1)
+	ctx, spec := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, spec)
 	if e != nil {
 		t.Fatal(e)
@@ -168,7 +168,7 @@ func TestManagedReservationSettlementIsIdempotentAndRetainsUnknown(t *testing.T)
 	if e != nil || a.State != "settled" || a.CostMicros == nil || *a.CostMicros != 3 {
 		t.Fatalf("settlement=%+v err=%v", a, e)
 	}
-	ctx, spec = startAttempt(t, m, id, 1)
+	ctx, spec = startAttempt(t, m, id)
 	h, e = m.Prepare(ctx, spec)
 	if e != nil {
 		t.Fatal(e)
@@ -193,7 +193,7 @@ func TestManagedActualUsageAboveReservationIsFullyChargedAndBlocksLaterCalls(t *
 	if _, e := m.UpdatePolicy(ctx, "projects", "default", 1, controlplane.Policy{Limits: controlplane.Limits{MonthlyBudgetMicros: 100}}, "operator"); e != nil {
 		t.Fatal(e)
 	}
-	c, s := startAttempt(t, m, id, 1)
+	c, s := startAttempt(t, m, id)
 	h, e := m.Prepare(c, s)
 	if e != nil {
 		t.Fatal(e)
@@ -224,7 +224,7 @@ func TestManagedActualUsageAboveReservationIsFullyChargedAndBlocksLaterCalls(t *
 	if !found {
 		t.Fatal("missing monetary account")
 	}
-	c, s = startAttempt(t, m, id, 1)
+	c, s = startAttempt(t, m, id)
 	if _, e = m.Prepare(c, s); e == nil || llm.AsError(e).Status != 429 {
 		t.Fatalf("overrun did not block subsequent dispatch: %v", e)
 	}
@@ -232,7 +232,7 @@ func TestManagedActualUsageAboveReservationIsFullyChargedAndBlocksLaterCalls(t *
 
 func TestManagedCrashedDispatchRecoveryRetainsUnknownMoney(t *testing.T) {
 	m, id, pool, schema := managedFixture(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, s)
 	if e != nil {
 		t.Fatal(e)
@@ -277,7 +277,7 @@ func TestManagedPriorMonthUnknownHoldConstrainsNewMonthUntilReconciliation(t *te
 	if _, e := m.UpdatePolicy(ctx, "projects", "default", 1, controlplane.Policy{Limits: controlplane.Limits{MonthlyBudgetMicros: 100}}, "operator"); e != nil {
 		t.Fatal(e)
 	}
-	c, s := startAttempt(t, m, id, 1)
+	c, s := startAttempt(t, m, id)
 	h, e := m.Prepare(c, s)
 	if e != nil {
 		t.Fatal(e)
@@ -290,7 +290,8 @@ func TestManagedPriorMonthUnknownHoldConstrainsNewMonthUntilReconciliation(t *te
 	}
 	// Move only the monetary enforcement windows across the UTC month boundary.
 	for _, statement := range []string{
-		"INSERT INTO " + schema + ".gateway_accounts (scope_type,scope_id,metric,window_start,used,reserved) SELECT scope_type,scope_id,metric,window_start-interval '1 month',used,reserved FROM " + schema + ".gateway_accounts WHERE metric='cost'",
+		"INSERT INTO " + schema + ".gateway_accounts (scope_type,scope_id,metric,window_start,used,reserved,bucket) SELECT scope_type,scope_id,metric,window_start-interval '1 month',used,reserved,bucket FROM " + schema + ".gateway_accounts WHERE metric='cost'",
+		"UPDATE " + schema + ".gateway_holds SET charges=jsonb_set(charges,'{month}',to_jsonb((charges->>'month')::timestamptz-interval '1 month'))",
 		"UPDATE " + schema + ".gateway_reservations SET window_start=window_start-interval '1 month' WHERE metric='cost'",
 		"DELETE FROM " + schema + ".gateway_accounts WHERE metric='cost' AND window_start=date_trunc('month',clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
 	} {
@@ -314,7 +315,7 @@ func TestManagedPriorMonthUnknownHoldConstrainsNewMonthUntilReconciliation(t *te
 	if !found {
 		t.Fatal("no monetary account view")
 	}
-	next, attempt := startAttempt(t, m, id, 1)
+	next, attempt := startAttempt(t, m, id)
 	if _, e = m.Prepare(next, attempt); e == nil || llm.AsError(e).Status != 429 {
 		t.Fatalf("previous-month uncertain money became available again: %v", e)
 	}
@@ -348,7 +349,7 @@ func TestManagedParentBudgetIsAtomicAcrossConcurrentKeys(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, s := startAttempt(t, m, child, 1)
+		_, s := startAttempt(t, m, child)
 		specs = append(specs, s)
 	}
 	var accepted atomic.Int32
@@ -369,7 +370,7 @@ func TestManagedParentBudgetIsAtomicAcrossConcurrentKeys(t *testing.T) {
 }
 func TestManagedFinishedRequestCannotDispatchPreparedAttempt(t *testing.T) {
 	m, id := managed(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, s)
 	if e != nil {
 		t.Fatal(e)
@@ -386,7 +387,7 @@ func TestManagedFinishedRequestCannotDispatchPreparedAttempt(t *testing.T) {
 }
 func TestManagedExpiredPreparedCleanupFencesDispatch(t *testing.T) {
 	m, id, pool, schema := managedFixture(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, s)
 	if e != nil {
 		t.Fatal(e)
@@ -415,7 +416,7 @@ func TestManagedExpiredPreparedCleanupFencesDispatch(t *testing.T) {
 }
 func TestManagedUnknownReconciliationPreservesBudgetAndFencesLateUsage(t *testing.T) {
 	m, id := managed(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, s)
 	if e != nil {
 		t.Fatal(e)
@@ -443,7 +444,7 @@ func TestManagedUnknownReconciliationPreservesBudgetAndFencesLateUsage(t *testin
 }
 func TestManagedMissingPriceRejectsBudgetedAttempt(t *testing.T) {
 	m, id := managed(t)
-	ctx, s := startAttempt(t, m, id, 1)
+	ctx, s := startAttempt(t, m, id)
 	if _, e := m.PutEntity(ctx, "projects", "default", controlplane.EntityInput{Name: "Budgeted", Revision: 1, Policy: controlplane.Policy{Limits: controlplane.Limits{MonthlyBudgetMicros: 1000}}}, "operator"); e != nil {
 		t.Fatal(e)
 	}
@@ -454,7 +455,7 @@ func TestManagedMissingPriceRejectsBudgetedAttempt(t *testing.T) {
 }
 func TestManagedRevocationBetweenPrepareAndDispatchPreventsCall(t *testing.T) {
 	m, id := managed(t)
-	ctx, spec := startAttempt(t, m, id, 1)
+	ctx, spec := startAttempt(t, m, id)
 	h, e := m.Prepare(ctx, spec)
 	if e != nil {
 		t.Fatal(e)
@@ -474,5 +475,31 @@ func TestManagedRevocationBetweenPrepareAndDispatchPreventsCall(t *testing.T) {
 	}
 	if _, e = m.Authenticate(ctx, "fixture-key"); e == nil {
 		t.Fatal("revoked key authenticated")
+	}
+}
+
+func TestNewLimitCountsExistingBucketsAndHolds(t *testing.T) {
+	m, id, db, _ := managedFixture(t)
+	ctx, s := startAttempt(t, m, id)
+	h, e := m.Prepare(ctx, s)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var n int
+	if e = db.QueryRow(ctx, "SELECT count(*) FROM gateway_accounts WHERE scope_type='project' AND bucket<>0 AND metric='cost' AND reserved>0").Scan(&n); e != nil || n != 1 {
+		t.Fatal(n, e)
+	}
+	if _, e = m.UpdatePolicy(ctx, "projects", "default", 1, controlplane.Policy{Limits: controlplane.Limits{MonthlyBudgetMicros: 67}}, "operator"); e != nil {
+		t.Fatal(e)
+	}
+	c, next := startAttempt(t, m, id)
+	if _, e = m.Prepare(c, next); e == nil || llm.AsError(e).Status != 429 {
+		t.Fatalf("budget did not include open hold %v", e)
+	}
+	if e = h.Abort(ctx, context.Canceled); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = m.Prepare(c, next); e != nil {
+		t.Fatalf("original bucket was not refunded %v", e)
 	}
 }

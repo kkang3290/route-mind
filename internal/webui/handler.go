@@ -2,6 +2,9 @@
 package webui
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"io/fs"
 	"net/http"
 	"path"
@@ -69,6 +72,14 @@ func serveIndex(w http.ResponseWriter, r *http.Request, assets fs.FS) {
 		w.WriteHeader(503)
 		return
 	}
+	random := make([]byte, 18)
+	if _, err := rand.Read(random); err != nil {
+		w.WriteHeader(503)
+		return
+	}
+	nonce := base64.RawStdEncoding.EncodeToString(random)
+	b = bytes.ReplaceAll(b, []byte("ROUTE_MIND_NONCE"), []byte(nonce))
+	w.Header().Set("Content-Security-Policy", strings.Replace(policy, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method != "HEAD" {
 		_, _ = w.Write(b)

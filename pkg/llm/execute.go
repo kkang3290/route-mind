@@ -3,6 +3,10 @@ package llm
 import (
 	"context"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 type streamState struct {
@@ -69,7 +73,23 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 	attemptID := NewAttemptID()
 	md := Metadata(ctx)
 	trace := traceID(md.RequestID)
-	callCtx = context.WithValue(callCtx, spanKey{}, outboundSpan{trace, attemptID[:16]})
+	callCtx, span := otel.Tracer("route-mind").Start(callCtx, "provider."+op.purpose)
+	span.SetAttributes(attribute.String("model", op.model), attribute.String("deployment", d.ID), attribute.String("attempt.id", attemptID))
+	defer func() {
+		if err != nil {
+			span.SetStatus(codes.Error, telemetryError(err))
+		}
+		span.End()
+	}()
+	spanID, flags := attemptID[:16], "00"
+	if sc := span.SpanContext(); sc.IsValid() {
+		trace = sc.TraceID().String()
+		spanID = sc.SpanID().String()
+		if sc.IsSampled() {
+			flags = "01"
+		}
+	}
+	callCtx = context.WithValue(callCtx, spanKey{}, outboundSpan{trace, spanID, flags})
 	op.state.start = started
 	op.state.first = 0
 	observer, _ := ctx.Value(observerKey{}).(AttemptObserver)
@@ -148,7 +168,7 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 			}
 		}
 		if dispatched {
-			g.observeAttempt(ctx, AttemptTrace{TraceID: trace, SpanID: attemptID[:16], RequestID: md.RequestID, AttemptID: attemptID, Model: op.model, Deployment: d.ID, Provider: d.Provider, Resource: d.Resource, Phase: op.purpose, ErrorCode: telemetryError(err), UpstreamRequestID: out.response.UpstreamRequestID, Duration: time.Since(started), FirstToken: op.state.first, Dispatched: true, UsageKnown: out.usage.Known, DeliveryFailed: op.state.sinkFailed}, out.usage, err)
+			g.observeAttempt(ctx, AttemptTrace{TraceID: trace, SpanID: spanID, RequestID: md.RequestID, AttemptID: attemptID, Model: op.model, Deployment: d.ID, Provider: d.Provider, Resource: d.Resource, Phase: op.purpose, ErrorCode: telemetryError(err), UpstreamRequestID: out.response.UpstreamRequestID, Duration: time.Since(started), FirstToken: op.state.first, Dispatched: true, UsageKnown: out.usage.Known, DeliveryFailed: op.state.sinkFailed}, out.usage, err)
 		}
 	}()
 	check := func() error {
@@ -209,6 +229,10 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 		g.Metrics.RespondCalls.Add(1)
 	default:
 		g.Metrics.DirectCalls.Add(1)
+	}
+	if clock, _ := ctx.Value(providerClockKey{}).(*ProviderClock); clock != nil {
+		clock.start()
+		defer func() { clock.finish(err) }()
 	}
 	out, err = op.invoke(callCtx, d)
 	providerErr = err

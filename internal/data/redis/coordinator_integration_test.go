@@ -381,3 +381,71 @@ func TestRedisPolicyMismatchDoesNotResetSharedState(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStaticRequestShardsFailClosedOnTopologyChange(t *testing.T) {
+	ctx := context.Background()
+	raw, admin, s := testutil.Redis(t)
+	s.ShardEnvs = []string{"WEST", "EAST"}
+	p := Policy{RequestLimit: 5, PrincipalLimit: 1, RatePerMinute: 60, Burst: 5, UpstreamLimit: 4, ProviderLimit: 2, CircuitFailures: 1, CircuitCooldown: time.Second, Providers: []ProviderIdentity{{"p", "openai", "https://p.example/v1"}}}
+	// Both shard namespaces belong exclusively to this random fixture.
+	t.Cleanup(func() {
+		for _, suffix := range []string{"-req-0", "-req-1"} {
+			pattern := "route-mind:{" + s.Namespace + suffix + "}:*"
+			keys, err := admin.Keys(ctx, pattern).Result()
+			if err != nil {
+				t.Error(err)
+				continue
+			}
+			if len(keys) > 0 {
+				if err = admin.Del(ctx, keys...).Err(); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	})
+	a, e := NewSharded(ctx, raw, s, p, []string{raw, raw})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	b, e := NewSharded(ctx, raw, s, p, []string{raw, raw})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer b.Close()
+	if a.shards[0].policy.RequestLimit != 3 || a.shards[1].policy.RequestLimit != 2 {
+		t.Fatal("bad apportionment")
+	}
+	permit, e := a.Admission().Acquire(ctx, "same")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = b.Admission().Acquire(ctx, "same"); e == nil {
+		t.Fatal("replica bypassed concurrency cap")
+	}
+	complete(t, permit, llm.OutcomeNeutral)
+	s.ShardEnvs = []string{"EAST", "WEST"}
+	if third, e := NewSharded(ctx, raw, s, p, []string{raw, raw}); e == nil {
+		third.Close()
+		t.Fatal("conflicting shard order accepted")
+	}
+}
+
+func TestLoginFailureBudgetAcrossReplicas(t *testing.T) {
+	a, b, _, _ := fixture(t, nil)
+	ctx := context.Background()
+	for range 12 {
+		if err := a.LoginFailures(ctx, "account", 2, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := a.LoginFailures(ctx, "account", 2, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireCode(t, b.LoginFailures(ctx, "account", 2, false), "rate_limited")
+	if err := b.LoginFailures(ctx, "other", 2, false); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
-	"github.com/kkang3290/route-mind/internal/config"
-	cp "github.com/kkang3290/route-mind/internal/controlplane"
-	"github.com/kkang3290/route-mind/pkg/llm"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/kkang3290/route-mind/internal/config"
+	cp "github.com/kkang3290/route-mind/internal/controlplane"
+	"github.com/kkang3290/route-mind/pkg/llm"
+	"go.opentelemetry.io/otel"
 )
 
 // ManagedAdmission owns durable business admission, separately from short-lived
@@ -26,6 +28,7 @@ type requestRecord struct {
 	id             string
 	failure        error
 	deliveryFailed bool
+	stream         bool
 }
 
 func (h *Handler) application(r *http.Request) *Dependencies {
@@ -41,7 +44,9 @@ func (h *Handler) managedContext(r *http.Request) (*http.Request, config.Princip
 	if e != nil {
 		return r, config.Principal{}, e
 	}
-	id, e := h.options.Managed.Authenticate(ctx, key)
+	authCtx, authSpan := otel.Tracer("route-mind").Start(ctx, "identity.authenticate")
+	id, e := h.options.Managed.Authenticate(authCtx, key)
+	authSpan.End()
 	if e != nil {
 		return r, config.Principal{}, e
 	}
@@ -83,7 +88,12 @@ func (h *Handler) beginInference(r *http.Request, model string, stream bool, run
 	if e := h.options.Managed.StartRequest(r.Context(), id, cp.RequestStart{ID: md.RequestID, Route: route(r), Model: model, RunID: run, Revision: md.Revision, Stream: stream, Deadline: deadline}); e != nil {
 		return r, e
 	}
-	r.Context().Value(recordKey{}).(*requestRecord).started = true
+	rec := r.Context().Value(recordKey{}).(*requestRecord)
+	rec.started = true
+	if stream {
+		rec.stream = true
+		h.streams.Add(1)
+	}
 	md.RunID = run
 	return r.WithContext(llm.WithCallMetadata(r.Context(), md)), nil
 }
@@ -94,6 +104,10 @@ func (h *Handler) endInference(r *http.Request, err error) error {
 	rec := r.Context().Value(recordKey{}).(*requestRecord)
 	if !rec.started || rec.ended {
 		return err
+	}
+	if rec.stream {
+		rec.stream = false
+		h.streams.Add(-1)
 	}
 	status, code, httpStatus := "completed", "", 200
 	if err != nil {

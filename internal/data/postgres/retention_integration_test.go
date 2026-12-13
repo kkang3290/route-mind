@@ -4,11 +4,12 @@ package postgres_test
 
 import (
 	"context"
+	"testing"
+	"time"
+
 	cp "github.com/kkang3290/route-mind/internal/controlplane"
 	"github.com/kkang3290/route-mind/internal/data/postgres"
 	"github.com/kkang3290/route-mind/pkg/llm"
-	"testing"
-	"time"
 )
 
 func TestManagedRetentionRollsUpSettledOnlyAndNeverResetsEnforcement(t *testing.T) {
@@ -16,7 +17,7 @@ func TestManagedRetentionRollsUpSettledOnlyAndNeverResetsEnforcement(t *testing.
 	ctx := context.Background()
 	var known, unknown string
 	for _, settled := range []bool{true, false} {
-		c, s := startAttempt(t, m, id, 1)
+		c, s := startAttempt(t, m, id)
 		h, e := m.Prepare(c, s)
 		if e != nil {
 			t.Fatal(e)
@@ -76,6 +77,10 @@ func TestManagedRetentionRollsUpSettledOnlyAndNeverResetsEnforcement(t *testing.
 	}
 	if report.Totals.Attempts != 2 || report.Totals.CostMicros != 3 || report.Totals.UnknownCount != 1 {
 		t.Fatalf("retained usage missing or double counted: %+v", report)
+	}
+	archive, err := m.Analyze(ctx, cp.Session{Platform: true}, cp.Analysis{ProjectID: "default", Dimension: "archive", Days: 1})
+	if err != nil || len(archive.Rows) != 1 || archive.Rows[0].Cost != "3" || archive.Rows[0].Attempts != 1 {
+		t.Fatalf("archive %+v %v", archive, err)
 	}
 	events, e := m.LedgerEvents(ctx, unknown, cp.Query{})
 	if e != nil || len(events.Data) < 3 {

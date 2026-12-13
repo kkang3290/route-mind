@@ -69,6 +69,6 @@ func (m *Managed) ReapAccounting(parent context.Context, limit int) error {
 			return e
 		}
 	}
-	_, e = m.db.Exec(ctx, "UPDATE "+m.table("gateway_requests")+" SET status='unknown',delivery='unknown',error_code='request_expired',ended_at=now() WHERE id IN (SELECT id FROM "+m.table("gateway_requests")+" WHERE status='running' AND deadline_at<clock_timestamp() ORDER BY deadline_at LIMIT $1)", limit)
+	_, e = m.db.Exec(ctx, "UPDATE "+m.table("gateway_requests")+" SET fact_revision=fact_revision+1,status='unknown',delivery='unknown',error_code='request_expired',ended_at=now() WHERE status='running' AND id IN (SELECT id FROM "+m.table("gateway_requests")+" WHERE status='running' AND deadline_at<clock_timestamp() ORDER BY deadline_at LIMIT $1)", limit)
 	return managedErr(e)
 }

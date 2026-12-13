@@ -141,9 +141,9 @@ func (s *Store) Create(parent context.Context, r *agent.Run, key, digest string)
 		return nil, false, unavailable(e)
 	}
 	defer tx.Rollback(context.Background())
-	// A short global allocation lock makes retained-run quotas atomic. It is never
+	// Serialize idempotency and the per-owner limit only for this principal. It is never
 	// held during model execution and is independent of per-run execution fencing.
-	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "route-mind:"+s.schema+":allocate"); e != nil {
+	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "route-mind:"+s.schema+":allocate:"+r.Owner); e != nil {
 		return nil, false, unavailable(e)
 	}
 	existing, e := s.lookup(ctx, tx, r.Owner, "create", key, digest)
@@ -157,15 +157,35 @@ func (s *Store) Create(parent context.Context, r *agent.Run, key, digest string)
 		}
 		return nil, false, unavailable(e)
 	}
-	var total, owned int
-	if e = tx.QueryRow(ctx, "SELECT count(*),count(*) FILTER (WHERE principal=$1) FROM "+s.table("agent_runs")+" WHERE expires_at>now()", r.Owner).Scan(&total, &owned); e != nil {
+	var owned int
+	if e = tx.QueryRow(ctx, "SELECT count(*) FROM "+s.table("agent_runs")+" WHERE principal=$1 AND expires_at>now()", r.Owner).Scan(&owned); e != nil {
 		return nil, false, unavailable(e)
-	}
-	if total >= s.options.MaxRuns {
-		return nil, false, llm.Failure("overloaded", "retained run capacity reached", 503)
 	}
 	if owned >= s.options.MaxRunsPerPrincipal {
 		return nil, false, llm.Failure("rate_limited", "principal retained run capacity reached", 429)
+	}
+	// Distribute the exact configured capacity, including the remainder.
+	var bucket int
+	claim := func() error {
+		return tx.QueryRow(ctx, `WITH candidate AS (
+ SELECT bucket FROM `+s.table("gateway_run_slots")+` WHERE total < ($1::bigint/64)+CASE WHEN bucket<$1%64 THEN 1 ELSE 0 END
+ ORDER BY (bucket+(hashtext($2)::bigint & 63))%64 LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE `+s.table("gateway_run_slots")+` SET total=total+1 WHERE bucket IN (SELECT bucket FROM candidate) RETURNING bucket`, s.options.MaxRuns, r.ID).Scan(&bucket)
+	}
+	e = claim()
+	if errors.Is(e, pgx.ErrNoRows) {
+		// Reuse the same locked cleanup and slot-release trigger as the
+		// background worker. A full slot table must not pin expired Runs.
+		if err := s.reapTx(ctx, tx, 1); err != nil {
+			return nil, false, err
+		}
+		e = claim()
+	}
+	if errors.Is(e, pgx.ErrNoRows) {
+		return nil, false, llm.Failure("overloaded", "retained run capacity reached", 503)
+	}
+	if e != nil {
+		return nil, false, unavailable(e)
 	}
 	r.OperationID = agent.NewID()
 	r.Revision = 1
@@ -174,7 +194,7 @@ func (s *Store) Create(parent context.Context, r *agent.Run, key, digest string)
 		return nil, false, e
 	}
 	var internalID int64
-	e = tx.QueryRow(ctx, "INSERT INTO "+s.table("agent_runs")+" (public_id,principal,status,revision,schema_version,state,operation_id,deadline_at,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", r.ID, r.Owner, r.Status, r.Revision, r.SchemaVersion, data, r.OperationID, r.DeadlineAt, r.ExpiresAt, r.CreatedAt).Scan(&internalID)
+	e = tx.QueryRow(ctx, "INSERT INTO "+s.table("agent_runs")+" (slot,public_id,principal,status,revision,schema_version,state,operation_id,deadline_at,expires_at,created_at) VALUES($11,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", r.ID, r.Owner, r.Status, r.Revision, r.SchemaVersion, data, r.OperationID, r.DeadlineAt, r.ExpiresAt, r.CreatedAt, bucket).Scan(&internalID)
 	if e != nil {
 		return nil, false, unavailable(e)
 	}
@@ -366,6 +386,16 @@ func (s *Store) Reap(parent context.Context, limit int) error {
 		return unavailable(e)
 	}
 	defer tx.Rollback(context.Background())
+	if err := s.reapTx(ctx, tx, limit); err != nil {
+		return err
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return unavailable(e)
+	}
+	return nil
+}
+
+func (s *Store) reapTx(ctx context.Context, tx pgx.Tx, limit int) error {
 	rows, e := tx.Query(ctx, "SELECT "+runColumns+" FROM "+s.table("agent_runs")+" WHERE status IN ('running','responding','awaiting_tool_results') AND deadline_at<=now() ORDER BY deadline_at LIMIT $1 FOR UPDATE SKIP LOCKED", limit)
 	if e != nil {
 		return unavailable(e)
@@ -415,9 +445,6 @@ func (s *Store) Reap(parent context.Context, limit int) error {
 		}
 	}
 	if _, e = tx.Exec(ctx, "DELETE FROM "+s.table("agent_runs")+" WHERE id IN (SELECT id FROM "+s.table("agent_runs")+" WHERE status IN ('completed','incomplete','failed','cancelled') AND expires_at<=now() ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)", limit); e != nil {
-		return unavailable(e)
-	}
-	if e = tx.Commit(ctx); e != nil {
 		return unavailable(e)
 	}
 	return nil

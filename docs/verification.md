@@ -2,7 +2,7 @@
 
 ## 本地检查
 
-需要 Go 1.26.11+、Node 24.14.1 / npm 11.11.0。先 `make frontend-install`（冻结锁文件、禁用 lifecycle scripts）。默认单元测试只使用本地假上游，不需要真实 Provider 密钥，也不会调用付费模型。
+需要 Go 1.26.12+、Node 24.14.1 / npm 11.11.0。先 `make frontend-install`（冻结锁文件、禁用 lifecycle scripts）。默认单元测试只使用本地假上游，不需要真实 Provider 密钥，也不会调用付费模型。
 
 ```sh
 make check       # Go unit/race/vet、React type/lint/test、契约漂移、嵌入资产构建及迁移完整性
@@ -92,20 +92,25 @@ TEST_RUNTIME_IMAGE=route-mind:local TEST_MIGRATION_IMAGE=route-mind-migrate:loca
 
 镜像验证需要访问基础镜像仓库。本机二进制测试不能替代镜像构建/启动验证；CI 结果以对应提交的 GitHub Actions 为准。
 
+## 分析与监控验证
+
+设置独立的 `TEST_CLICKHOUSE_URL` 和 `TEST_CLICKHOUSE_PASSWORD`，在测试库执行 [建表脚本](../deploy/clickhouse.sql)。`make integration-all` 会验证真实 ClickHouse 的版本替换与重放。`CAPACITY_ANALYTICS=1 make capacity` 会核对本次压测的请求、成功数、调用和费用。参见[容量参数和验收边界](production.md)。
+
+在仓库根目录运行以下命令检查部署配置和告警。
+
+```sh
+helm lint deploy/helm/route-mind
+go test -tags=helm -run TestHelmRoleConfigs -count=1 ./internal/app
+(cd deploy/monitoring && promtool check rules alerts.yml && promtool test rules alerts.test.yml)
+```
+
 ## 已知依赖告警
 
-2026-12-01 对含 go-redis/v9 v9.24.0 的锁定依赖重新运行 `go mod verify` 与固定版本 govulncheck：0 个可达漏洞，仍有 1 个 package 级和 5 个 module 级未调用告警；这不等于所有依赖零告警，也不保证不存在未知漏洞。新增 Redis 依赖和传递依赖通过模块 checksum 校验；x/sys 已升级 v0.50.0，原 GO-2026-5024 不再出现。React 的 native `npm audit` 为 0 漏洞；269 个包注册表签名与 105 个 provenance attestations 已验证，签名不等于没有未知恶意行为。
+2026-12-13 使用 Go 1.26.12、x/net v0.64.0、OpenTelemetry v1.47.0 和 gRPC v1.83.2 重新运行 `go mod verify` 和 `make vuln`。模块校验通过，govulncheck 未发现可达漏洞。包级告警仍有一项。Kratos v2.9.2 的 [GO-2026-5471](https://pkg.go.dev/vuln/GO-2026-5471) 未列出修复版本，静态检查未发现对受影响符号的调用。请在 2026-12-23 前复核，如调用路径变更或上游提供修复，提前复核。CI 保留告警。
 
-| Advisory | 模块 | 修复版本 | 暂缓原因 |
-|---|---|---|---|
-| [GO-2026-5471](https://pkg.go.dev/vuln/GO-2026-5471) | Kratos v2.9.2 | 未提供 | package 级 Confused Deputy 告警，静态分析未发现受影响符号调用；继续跟踪上游，不作绝对安全结论。 |
-| [GO-2026-6443](https://pkg.go.dev/vuln/GO-2026-6443) | grpc v1.74.2 | v1.82.2 | module 级，当前未启用 gRPC server。 |
-| [GO-2026-6441](https://pkg.go.dev/vuln/GO-2026-6441) | grpc v1.74.2 | v1.83.1 | module 级，当前未启用 xDS。 |
-| [GO-2026-6348](https://pkg.go.dev/vuln/GO-2026-6348) | grpc v1.74.2 | v1.83.1 | module 级，当前未启用 gRPC transport server。 |
-| [GO-2026-6061](https://pkg.go.dev/vuln/GO-2026-6061) | grpc v1.74.2 | v1.82.1 | module 级，当前未启用相应 xDS/HTTP2 server。 |
-| [GO-2026-4762](https://pkg.go.dev/vuln/GO-2026-4762) | grpc v1.74.2 | v1.79.3 | module 级，当前无 gRPC 授权入口。 |
+按锁文件重新安装前端依赖后，`npm audit` 报告 0 项漏洞。已验证 340 个包的注册表签名以及 114 份来源证明。检查只覆盖扫描当时可用的数据。
 
-在 **2026-12-23 前**复核；引入 gRPC/xDS/Windows 功能、变更相关调用路径或上游提供修复时提前复核。CI 不抑制这些告警。详细结果：
+可用以下命令复查 Go 依赖。
 
 ```sh
 go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -show verbose ./...

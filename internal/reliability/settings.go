@@ -18,15 +18,16 @@ type Admission interface {
 }
 
 type Settings struct {
-	Mode               string `yaml:"mode"`
-	Namespace          string `yaml:"namespace"`
-	URLEnv             string `yaml:"url_env"`
-	AllowInsecureLocal bool   `yaml:"allow_insecure_local"`
-	MaxConnections     int    `yaml:"max_connections"`
-	DialTimeoutMS      int    `yaml:"dial_timeout_ms"`
-	OperationTimeoutMS int    `yaml:"operation_timeout_ms"`
-	LeaseTTLMS         int    `yaml:"lease_ttl_ms"`
-	RenewIntervalMS    int    `yaml:"renew_interval_ms"`
+	ShardEnvs          []string `yaml:"request_shard_envs" json:",omitempty"`
+	Mode               string   `yaml:"mode"`
+	Namespace          string   `yaml:"namespace"`
+	URLEnv             string   `yaml:"url_env"`
+	AllowInsecureLocal bool     `yaml:"allow_insecure_local"`
+	MaxConnections     int      `yaml:"max_connections"`
+	DialTimeoutMS      int      `yaml:"dial_timeout_ms"`
+	OperationTimeoutMS int      `yaml:"operation_timeout_ms"`
+	LeaseTTLMS         int      `yaml:"lease_ttl_ms"`
+	RenewIntervalMS    int      `yaml:"renew_interval_ms"`
 }
 
 func DefaultSettings() Settings {
@@ -43,7 +44,7 @@ func (s Settings) Validate() error {
 		return nil
 	}
 	if !namespacePattern.MatchString(s.Namespace) || s.URLEnv == "" {
-		return errors.New("Redis coordination requires a valid namespace and URL environment reference")
+		return errors.New("configure a valid namespace and URL environment reference for Redis coordination")
 	}
 	if s.MaxConnections < 1 || s.MaxConnections > 256 || s.DialTimeoutMS < 10 || s.DialTimeoutMS > 5000 || s.OperationTimeoutMS < 10 || s.OperationTimeoutMS > 2000 || s.LeaseTTLMS < 300 || s.LeaseTTLMS > 300000 || s.RenewIntervalMS < 20 || s.RenewIntervalMS > s.LeaseTTLMS/3 || s.OperationTimeoutMS >= s.RenewIntervalMS {
 		return errors.New("invalid Redis pool, timeout or lease limits")
@@ -67,7 +68,7 @@ func ValidateRedisURL(raw string, allowLocal, production bool) error {
 	if u.Path != "" && u.Path != "/" {
 		db, err := strconv.Atoi(u.Path[1:])
 		if err != nil || db < 0 || db > 15 {
-			return errors.New("Redis database index must be between 0 and 15")
+			return errors.New("invalid Redis database index (expected 0 to 15)")
 		}
 	}
 	switch u.Scheme {
@@ -78,7 +79,7 @@ func ValidateRedisURL(raw string, allowLocal, production bool) error {
 		}
 	case "rediss":
 	default:
-		return errors.New("Redis requires rediss or explicit loopback redis")
+		return errors.New("use rediss or explicit loopback redis")
 	}
 	if production {
 		password, ok := u.User.Password()
