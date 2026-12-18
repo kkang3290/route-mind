@@ -84,12 +84,17 @@ func (h *adminHandler) editRoutingResource(w http.ResponseWriter, r *http.Reques
 		}
 		selected := &rev.Document.Models[index]
 		if len(selected.Deployments) == 0 {
-			catalog, err := llm.NewCatalog([]llm.Model{*selected})
+			catalog, err := llm.NewCatalog(rev.Document.Models)
 			if err != nil {
 				writeError(w, "openai", err)
 				return
 			}
-			*selected = catalog.Models()[0]
+			normalized, ok := catalog.Get(selected.ID)
+			if !ok {
+				writeError(w, "openai", llm.Failure("not_found", "draft model not found", 404))
+				return
+			}
+			*selected = normalized
 		}
 		di := slices.IndexFunc(selected.Deployments, func(d llm.Deployment) bool { return d.ID == id })
 		if kind == "deployments" {

@@ -68,6 +68,12 @@ jobs:
           fi
           make migration-verify BASE_REF="$base"
       - run: make vuln
+      - name: Verify Helm chart and role secret isolation
+        run: |
+          if command -v helm >/dev/null 2>&1; then
+            helm lint deploy/helm/route-mind
+            go test -tags=helm ./internal/app -run '^TestHelmRoleConfigs$' -v
+          fi
       - name: Build separate application and migration images
         run: |
           docker build --target runtime -t route-mind:ci .

@@ -43,6 +43,23 @@ func (a *localAdmission) Acquire(ctx context.Context, id string) (llm.Permit, er
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
+	if len(a.buckets) > 1024 {
+		// Lazily evict idle, fully-refilled buckets to keep memory bounded.
+		evicted := 0
+		for k, v := range a.buckets {
+			if k == id || v.active > 0 {
+				continue
+			}
+			refilled := v.tokens + now.Sub(v.at).Seconds()*float64(a.rate)/60
+			if refilled >= float64(a.burst) {
+				delete(a.buckets, k)
+				evicted++
+				if evicted >= 64 {
+					break
+				}
+			}
+		}
+	}
 	b := a.buckets[id]
 	if b == nil {
 		b = &bucket{tokens: float64(a.burst), at: now}

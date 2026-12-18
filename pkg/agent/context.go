@@ -68,7 +68,11 @@ func (e *Engine) view(r *Run, stream bool) (View, error) {
 			}
 			if action == "work" {
 				terminalTool := r.Compatibility && required
-				if !terminalTool && (r.Counters.Steps >= r.Limits.MaxSteps-1 || r.Counters.Calls > r.Limits.MaxCalls-4 || r.Limits.MaxReservedOutput-r.Counters.ReservedOutput < r.Limits.WorkTokens+r.Input.MaxTokens+r.Limits.DecisionTokens) {
+				decisionBudget := r.Limits.DecisionTokens
+				if _, isLLM := e.decider.(interface{ ModelID() string }); isLLM {
+					decisionBudget *= 2
+				}
+				if !terminalTool && (r.Counters.Steps >= r.Limits.MaxSteps-1 || r.Counters.Calls > r.Limits.MaxCalls-4 || r.Limits.MaxReservedOutput-r.Counters.ReservedOutput < r.Limits.WorkTokens+r.Input.MaxTokens+decisionBudget) {
 					continue
 				}
 			}

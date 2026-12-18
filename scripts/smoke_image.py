@@ -139,14 +139,23 @@ admin:
                 subprocess.run(['docker', 'logs', '--tail', '25', name], check=False)
             raise
         finally:
+            cleanup_errors = []
             for name in reversed(containers):
-                owned(name)
-                run(['rm', '-f', name])
+                try:
+                    owned(name)
+                    run(['rm', '-f', name])
+                except BaseException as exc:
+                    cleanup_errors.append(f'{name}: {exc}')
             if created_network:
-                evidence = json.loads(run(['network', 'inspect', network]).stdout)[0]
-                if evidence['Labels'].get('route-mind.owner') != token:
-                    raise RuntimeError('refusing network cleanup without ownership')
-                run(['network', 'rm', network])
+                try:
+                    evidence = json.loads(run(['network', 'inspect', network]).stdout)[0]
+                    if evidence['Labels'].get('route-mind.owner') != token:
+                        raise RuntimeError('refusing network cleanup without ownership')
+                    run(['network', 'rm', network])
+                except BaseException as exc:
+                    cleanup_errors.append(f'{network}: {exc}')
+            if cleanup_errors:
+                raise RuntimeError('cleanup failures: ' + '; '.join(cleanup_errors))
 
 
 if __name__ == '__main__':

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/metrics"
 	"sync/atomic"
 	"time"
 
@@ -77,6 +78,9 @@ type Histogram struct {
 }
 
 func (h *Histogram) Observe(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
 	h.ns.Add(uint64(d))
 	i := 0
 	for i < len(buckets) && d.Seconds() > buckets[i] {
@@ -95,7 +99,17 @@ func (h *Histogram) Write(w io.Writer, name string) {
 	fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n%s_count %d\n%s_sum %g\n", name, count, name, count, name, float64(h.ns.Load())/1e9)
 }
 func Process(w io.Writer) {
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
-	fmt.Fprintf(w, "route_mind_go_goroutines %d\nroute_mind_heap_bytes %d\nroute_mind_gc_cycles_total %d\n", runtime.NumGoroutine(), mem.HeapAlloc, mem.NumGC)
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+	}
+	metrics.Read(samples)
+	var heapBytes, gcCycles uint64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		gcCycles = samples[1].Value.Uint64()
+	}
+	fmt.Fprintf(w, "# TYPE route_mind_go_goroutines gauge\nroute_mind_go_goroutines %d\n# TYPE route_mind_heap_bytes gauge\nroute_mind_heap_bytes %d\n# TYPE route_mind_gc_cycles_total counter\nroute_mind_gc_cycles_total %d\n", runtime.NumGoroutine(), heapBytes, gcCycles)
 }

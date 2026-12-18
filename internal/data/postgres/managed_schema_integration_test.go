@@ -10,7 +10,7 @@ import (
 func TestManagedSchemaKeepsAccountingIndependentFromRunCascade(t *testing.T) {
 	_, pool, schema := setup(t)
 	ctx := context.Background()
-	for _, table := range []string{"gateway_tenants", "gateway_projects", "gateway_principals", "gateway_keys", "gateway_revisions", "gateway_state", "gateway_requests", "gateway_attempts", "gateway_accounts", "gateway_reservations", "gateway_ledger", "gateway_sessions", "gateway_audit", "gateway_instances"} {
+	for _, table := range []string{"gateway_tenants", "gateway_projects", "gateway_principals", "gateway_keys", "gateway_revisions", "gateway_deployment_bindings", "gateway_state", "gateway_requests", "gateway_attempts", "gateway_accounts", "gateway_reservations", "gateway_ledger", "gateway_sessions", "gateway_audit", "gateway_instances"} {
 		var exists bool
 		if e := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", schema+"."+table).Scan(&exists); e != nil || !exists {
 			t.Fatalf("required managed table %s missing: %v", table, e)

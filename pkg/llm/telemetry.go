@@ -7,6 +7,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,10 +32,14 @@ func TraceParent(ctx context.Context) string {
 }
 func traceID(id string) string {
 	b, e := hex.DecodeString(id)
-	if e != nil || len(b) != 16 || id == "00000000000000000000000000000000" {
+	if e != nil || len(b) != 16 {
 		return NewAttemptID()
 	}
-	return id
+	lower := hex.EncodeToString(b)
+	if lower == "00000000000000000000000000000000" {
+		return NewAttemptID()
+	}
+	return lower
 }
 
 type metricLabels struct{ Model, Deployment, Phase, Error string }
@@ -130,6 +135,10 @@ func (g *Gateway) observeAttempt(ctx context.Context, s AttemptTrace, u Usage, e
 		func() { defer func() { _ = recover() }(); callback(ctx, s) }()
 	}
 }
+func promLabelValue(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+	return `"` + r.Replace(s) + `"`
+}
 func (g *Gateway) WritePrometheus(w io.Writer) {
 	g.mu.Lock()
 	snapshot := make(map[metricLabels]attemptTelemetry, len(g.telemetry))
@@ -137,28 +146,52 @@ func (g *Gateway) WritePrometheus(w io.Writer) {
 		snapshot[k] = v
 	}
 	g.mu.Unlock()
+	if len(snapshot) == 0 {
+		return
+	}
 	keys := make([]metricLabels, 0, len(snapshot))
 	for k := range snapshot {
 		keys = append(keys, k)
 	}
 	label := func(k metricLabels) string {
-		return "model=" + strconv.Quote(k.Model) + ",deployment=" + strconv.Quote(k.Deployment) + ",phase=" + strconv.Quote(k.Phase) + ",error=" + strconv.Quote(k.Error)
+		return "model=" + promLabelValue(k.Model) + ",deployment=" + promLabelValue(k.Deployment) + ",phase=" + promLabelValue(k.Phase) + ",error=" + promLabelValue(k.Error)
 	}
 	sort.Slice(keys, func(i, j int) bool { return label(keys[i]) < label(keys[j]) })
-	for _, k := range keys {
-		v := snapshot[k]
-		labels := label(k)
-		_, _ = fmt.Fprintf(w, "route_mind_dispatch_rejections_total{%s} %d\n", labels, v.Rejections)
-		for _, h := range []struct {
-			name  string
-			value histogram
-		}{{"route_mind_attempt_duration_seconds", v.Duration}, {"route_mind_attempt_first_token_seconds", v.FirstToken}} {
-			for i, b := range durationBounds {
-				_, _ = fmt.Fprintf(w, "%s_bucket{%s,le=%q} %d\n", h.name, labels, strconv.FormatFloat(b, 'g', -1, 64), h.value.Buckets[i])
+	encoded := make([]string, len(keys))
+	for i, k := range keys {
+		encoded[i] = label(k)
+	}
+	_, _ = io.WriteString(w, "# TYPE route_mind_dispatch_rejections_total counter\n")
+	for i, k := range keys {
+		_, _ = fmt.Fprintf(w, "route_mind_dispatch_rejections_total{%s} %d\n", encoded[i], snapshot[k].Rejections)
+	}
+	writeHistogram := func(name string, get func(attemptTelemetry) histogram) {
+		_, _ = fmt.Fprintf(w, "# TYPE %s histogram\n", name)
+		for i, k := range keys {
+			h := get(snapshot[k])
+			for j, b := range durationBounds {
+				_, _ = fmt.Fprintf(w, "%s_bucket{%s,le=%q} %d\n", name, encoded[i], strconv.FormatFloat(b, 'g', -1, 64), h.Buckets[j])
 			}
-			_, _ = fmt.Fprintf(w, "%s_bucket{%s,le=\"+Inf\"} %d\n%s_count{%s} %d\n%s_sum{%s} %g\n", h.name, labels, h.value.Count, h.name, labels, h.value.Count, h.name, labels, h.value.Sum)
+			_, _ = fmt.Fprintf(w, "%s_bucket{%s,le=\"+Inf\"} %d\n%s_count{%s} %d\n%s_sum{%s} %g\n", name, encoded[i], h.Count, name, encoded[i], h.Count, name, encoded[i], h.Sum)
 		}
-		_, _ = fmt.Fprintf(w, "route_mind_attempt_cancellations_total{%s} %d\nroute_mind_attempt_stream_interruptions_total{%s} %d\nroute_mind_output_rate_tokens_total{%s} %d\nroute_mind_output_rate_seconds_total{%s} %g\n", labels, v.Cancelled, labels, v.Interrupted, labels, v.OutputTokens, labels, v.OutputSeconds)
+	}
+	writeHistogram("route_mind_attempt_duration_seconds", func(v attemptTelemetry) histogram { return v.Duration })
+	writeHistogram("route_mind_attempt_first_token_seconds", func(v attemptTelemetry) histogram { return v.FirstToken })
+	_, _ = io.WriteString(w, "# TYPE route_mind_attempt_cancellations_total counter\n")
+	for i, k := range keys {
+		_, _ = fmt.Fprintf(w, "route_mind_attempt_cancellations_total{%s} %d\n", encoded[i], snapshot[k].Cancelled)
+	}
+	_, _ = io.WriteString(w, "# TYPE route_mind_attempt_stream_interruptions_total counter\n")
+	for i, k := range keys {
+		_, _ = fmt.Fprintf(w, "route_mind_attempt_stream_interruptions_total{%s} %d\n", encoded[i], snapshot[k].Interrupted)
+	}
+	_, _ = io.WriteString(w, "# TYPE route_mind_output_rate_tokens_total counter\n")
+	for i, k := range keys {
+		_, _ = fmt.Fprintf(w, "route_mind_output_rate_tokens_total{%s} %d\n", encoded[i], snapshot[k].OutputTokens)
+	}
+	_, _ = io.WriteString(w, "# TYPE route_mind_output_rate_seconds_total counter\n")
+	for i, k := range keys {
+		_, _ = fmt.Fprintf(w, "route_mind_output_rate_seconds_total{%s} %g\n", encoded[i], snapshot[k].OutputSeconds)
 	}
 }
 

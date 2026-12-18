@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { init, use as installCharts } from 'echarts/core'
+import { init, use as installCharts, type EChartsType } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { LineChart, BarChart } from 'echarts/charts'
 import {
@@ -9,7 +9,7 @@ import {
 } from 'echarts/components'
 import { api, moneyMicros, count, type DTO } from '../api/client'
 import { DataTable, ErrorNotice, Loading, Panel } from '../components'
-import { useAction, useResource } from '../hooks'
+import { useResource } from '../hooks'
 installCharts([
   GridComponent,
   TooltipComponent,
@@ -20,7 +20,7 @@ installCharts([
 ])
 type Row = DTO<'Statistics'>
 const priced = (r: Row) =>
-  r.attempts > 0 && r.unpriced < r.attempts && r.unknown < r.attempts
+  r.attempts > 0 && r.unpriced + r.unknown < r.attempts
 const expense = (r: Row) => (priced(r) ? moneyMicros(r.cost_micros) : '—')
 
 const dimensions: Record<string, string> = {
@@ -43,25 +43,41 @@ const format = (value: string, time: boolean) =>
     : value || '未归组'
 function Chart({ rows, time }: { rows: Row[]; time: boolean }) {
   const target = useRef<HTMLDivElement>(null)
+  const chartRef = useRef<EChartsType | null>(null)
   useEffect(() => {
-    if (!target.current || !rows.length) return
-    const chart = init(target.current)
+    const el = target.current
+    if (!el) return
+    const chart = init(el)
+    chartRef.current = chart
     const observer = new ResizeObserver(() => chart.resize())
-    observer.observe(target.current)
+    observer.observe(el)
+    return () => {
+      observer.disconnect()
+      chart.dispose()
+      chartRef.current = null
+    }
+  }, [])
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart || !rows.length) return
+    const style = getComputedStyle(document.documentElement)
+    const muted = style.getPropertyValue('--muted').trim() || '#737b86'
+    const line = style.getPropertyValue('--line').trim() || '#e1e0d9'
     chart.setOption({
       color: ['#2678d2', '#009982'],
       animation: false,
       grid: { top: 52, left: 64, right: 60, bottom: 50 },
       tooltip: { trigger: 'axis', renderMode: 'richText' },
-      legend: { top: 8, textStyle: { color: '#737b86' } },
+      legend: { top: 8, textStyle: { color: muted } },
       xAxis: {
         type: 'category',
         data: rows.map((r) => format(r.label, time)),
-        axisLabel: { hideOverlap: true },
+        axisLabel: { hideOverlap: true, color: muted },
+        axisLine: { lineStyle: { color: line } },
       },
       yAxis: [
-        { type: 'value', minInterval: 1 },
-        { type: 'value', splitLine: { show: false } },
+        { type: 'value', minInterval: 1, axisLabel: { color: muted }, splitLine: { lineStyle: { color: line } } },
+        { type: 'value', splitLine: { show: false }, axisLabel: { color: muted } },
       ],
       series: [
         {
@@ -82,10 +98,6 @@ function Chart({ rows, time }: { rows: Row[]; time: boolean }) {
         },
       ],
     })
-    return () => {
-      observer.disconnect()
-      chart.dispose()
-    }
   }, [rows, time])
   return (
     <div
@@ -125,21 +137,46 @@ export default function Analytics({
     rows = data?.rows ?? [],
     totals = total.data?.rows[0]
   const time = ['minute', 'hour', 'day'].includes(dimension)
-  const action = useAction()
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<Error | null>(null)
+  const exportAbort = useRef<AbortController | null>(null)
+  useEffect(() => () => exportAbort.current?.abort(), [])
   async function download() {
-    await action.run(async () => {
+    if (exporting) return
+    exportAbort.current?.abort()
+    const controller = new AbortController()
+    exportAbort.current = controller
+    setExporting(true)
+    setExportError(null)
+    try {
       let job = await api.data<DTO<'Export'>>('reports', {
         method: 'POST',
         body: { ...params, days: Number(params.days), dimension, personal },
+        signal: controller.signal,
       })
       for (let n = 0; n < 60 && !job.report; n++) {
-        if (job.status === 'failed') throw new Error('报表多次生成失败，请稍后重新导出。')
-        await new Promise((resolve) => setTimeout(resolve, 1000))
+        if (job.status === 'failed')
+          throw new Error('报表多次生成失败，请稍后重新导出。')
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 1000)
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer)
+              reject(new DOMException('Aborted', 'AbortError'))
+            },
+            { once: true },
+          )
+        })
         job = await api.data<DTO<'Export'>>(
           'reports?id=' + encodeURIComponent(job.id),
+          { signal: controller.signal },
         )
       }
+      if (job.status === 'failed')
+        throw new Error('报表多次生成失败，请稍后重新导出。')
       if (!job.report) throw new Error('报表生成超时，请检查后台任务状态。')
+      if (controller.signal.aborted) return
       const a = document.createElement('a')
       a.download = 'route-mind-' + dimension + '.json'
       a.href = URL.createObjectURL(
@@ -149,7 +186,16 @@ export default function Analytics({
       )
       a.click()
       setTimeout(() => URL.revokeObjectURL(a.href), 1000)
-    })
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setExportError(err instanceof Error ? err : new Error('导出失败'))
+      }
+    } finally {
+      if (exportAbort.current === controller) {
+        exportAbort.current = null
+        setExporting(false)
+      }
+    }
   }
   return (
     <>
@@ -157,14 +203,13 @@ export default function Analytics({
         className="filters report-filters"
         onSubmit={(e) => {
           e.preventDefault()
-          setFilter(
-            Object.fromEntries(
-              Array.from(new FormData(e.currentTarget), ([k, v]) => [
-                k,
-                String(v).trim(),
-              ]),
-            ),
+          const submitted = Object.fromEntries(
+            Array.from(new FormData(e.currentTarget), ([k, v]) => [
+              k,
+              String(v).trim(),
+            ]),
           )
+          setFilter((prev) => (archive ? { ...prev, ...submitted } : submitted))
         }}
       >
         <label>
@@ -231,7 +276,7 @@ export default function Analytics({
         )}
         <button className="primary">筛选</button>
       </form>
-      <ErrorNotice error={action.error ?? list.error ?? total.error} />
+      <ErrorNotice error={exportError ?? list.error ?? total.error} />
       {!archive &&
         (attemptsOnly || ['provider', 'deployment'].includes(dimension)) && (
           <small>
@@ -288,9 +333,9 @@ export default function Analytics({
             <button
               type="button"
               onClick={() => void download()}
-              disabled={action.pending || !data}
+              disabled={exporting || !data}
             >
-              {action.pending ? '生成中…' : '导出 JSON'}
+              {exporting ? '生成中…' : '导出 JSON'}
             </button>
           </div>
         }

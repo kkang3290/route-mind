@@ -67,7 +67,7 @@ func (m *Managed) EndRequest(parent context.Context, id string, r cp.RequestEnd)
 	_, e := m.db.Exec(ctx, `UPDATE `+m.table("gateway_requests")+`
  SET status=$2,delivery=$3,http_status=$4,error_code=$5,ended_at=now(),
      fact_revision=fact_revision+CASE WHEN status<>$2 THEN 1 ELSE 0 END
- WHERE id=$1 AND (status IN ('running','unknown') OR
+ WHERE id=$1 AND started_at=(SELECT started_at FROM `+m.table("gateway_request_ids")+` WHERE id=$1) AND (status IN ('running','unknown') OR
    ($2='failed' AND $3='failed' AND status IN ('completed','cancelled','failed') AND delivery<>'failed'))`, id, r.Status, r.Delivery, r.HTTPStatus, r.ErrorCode)
 	return managedErr(e)
 }
@@ -146,7 +146,10 @@ func (m *Managed) Prepare(parent context.Context, s llm.AttemptSpec) (llm.Attemp
 		var principal, key string
 		var requestRevision int64
 		var now time.Time
-		if e = tx.QueryRow(ctx, "SELECT principal_id,key_id,config_revision,clock_timestamp() FROM "+m.table("gateway_requests")+" WHERE id=$1 AND status='running' AND deadline_at>clock_timestamp() FOR SHARE", s.Metadata.RequestID).Scan(&principal, &key, &requestRevision, &now); e != nil {
+		if e = tx.QueryRow(ctx, "SELECT principal_id,key_id,config_revision,clock_timestamp() FROM "+m.table("gateway_requests")+" WHERE id=$1 AND started_at=(SELECT started_at FROM "+m.table("gateway_request_ids")+" WHERE id=$1) AND status='running' AND deadline_at>clock_timestamp() FOR SHARE", s.Metadata.RequestID).Scan(&principal, &key, &requestRevision, &now); e != nil {
+			if errors.Is(e, pgx.ErrNoRows) {
+				return llm.Failure("conflict", "request is no longer running or expired", 409)
+			}
 			return e
 		}
 		if principal != id.Metadata.PrincipalID || key != id.Metadata.KeyID || requestRevision != s.Metadata.Revision {
@@ -203,7 +206,7 @@ func (h *attemptHandle) Dispatch(parent context.Context) error {
 		if _, e := m.authorizeAttempt(ctx, tx, h.spec); e != nil {
 			return e
 		}
-		tag, e := tx.Exec(ctx, "UPDATE "+m.table("gateway_attempts")+" SET state='dispatched',version=version+1,updated_at=now() WHERE id=$1 AND state='prepared' AND deadline_at>clock_timestamp() AND EXISTS (SELECT 1 FROM "+m.table("gateway_requests")+" r WHERE r.id=request_id AND r.status='running' AND r.deadline_at>clock_timestamp())", h.id)
+		tag, e := tx.Exec(ctx, "UPDATE "+m.table("gateway_attempts")+" SET state='dispatched',version=version+1,updated_at=now() WHERE id=$1 AND started_at=(SELECT started_at FROM "+m.table("gateway_attempt_ids")+" WHERE id=$1) AND state='prepared' AND deadline_at>clock_timestamp() AND EXISTS (SELECT 1 FROM "+m.table("gateway_requests")+" r WHERE r.id=request_id AND r.started_at=(SELECT started_at FROM "+m.table("gateway_request_ids")+" WHERE id=request_id) AND r.status='running' AND r.deadline_at>clock_timestamp())", h.id)
 		if e != nil {
 			return e
 		}
@@ -236,7 +239,7 @@ func (h *attemptHandle) Abort(parent context.Context, cause error) error {
 		if cause != nil {
 			code = llm.AsError(cause).Code
 		}
-		if _, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_attempts")+" SET state='aborted',version=version+1,error_code=$2,updated_at=now() WHERE id=$1", h.id, code); e != nil {
+		if _, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_attempts")+" SET state='aborted',version=version+1,error_code=$2,updated_at=now() WHERE id=$1 AND started_at=$3", h.id, code, a.StartedAt); e != nil {
 			return e
 		}
 		return m.ledger(ctx, tx, h.id, "aborted", map[string]string{"error_code": code})
@@ -275,7 +278,11 @@ func (h *attemptHandle) Finalize(parent context.Context, r llm.AttemptResult) er
 		if a.State == "unknown" && a.Result != nil && sameUsage(a.Result.Usage, r.Usage) && a.Result.ErrorCode == r.ErrorCode {
 			return nil
 		}
-		return m.finalize(ctx, tx, a, r, "settlement")
+		event := "settlement"
+		if !r.Usage.Known {
+			event = "settlement_unknown"
+		}
+		return m.finalize(ctx, tx, a, r, event)
 	})
 	if e != nil && llm.AsError(e).Code == "storage_unavailable" {
 		c, stop := context.WithTimeout(context.Background(), 3*time.Second)
@@ -302,7 +309,7 @@ func (m *Managed) finalize(ctx context.Context, tx pgx.Tx, a cp.AttemptRecord, r
 		state = "unknown"
 	}
 	b, _ := json.Marshal(r)
-	if _, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_attempts")+" SET state=$2,version=version+1,result=$3,usage_known=$4,input_tokens=$5,output_tokens=$6,cost_micros=$7,error_code=$8,duration_ns=$9,first_token_ns=$10,updated_at=now() WHERE id=$1", a.ID, state, b, r.Usage.Known, r.Usage.InputTokens, r.Usage.OutputTokens, cost, r.ErrorCode, r.Duration.Nanoseconds(), r.FirstToken.Nanoseconds()); e != nil {
+	if _, e = tx.Exec(ctx, "UPDATE "+m.table("gateway_attempts")+" SET state=$2,version=version+1,result=$3,usage_known=$4,input_tokens=$5,output_tokens=$6,cost_micros=$7,error_code=$8,duration_ns=$9,first_token_ns=$10,updated_at=now() WHERE id=$1 AND started_at=$11", a.ID, state, b, r.Usage.Known, r.Usage.InputTokens, r.Usage.OutputTokens, cost, r.ErrorCode, r.Duration.Nanoseconds(), r.FirstToken.Nanoseconds(), a.StartedAt); e != nil {
 		return e
 	}
 	return m.ledger(ctx, tx, a.ID, event, map[string]any{"usage": r.Usage, "cost_micros": cost, "state": state, "error_code": r.ErrorCode})
@@ -443,7 +450,9 @@ func (m *Managed) Reconcile(parent context.Context, id string, version int64, us
 		var request string
 		err := tx.QueryRow(ctx, `SELECT r.id FROM `+m.table("gateway_requests")+` r
  JOIN `+m.table("gateway_attempts")+` a ON a.request_id=r.id
- WHERE a.id=$1 FOR SHARE OF r NOWAIT`, id).Scan(&request)
+ WHERE a.id=$1 AND a.started_at=(SELECT started_at FROM `+m.table("gateway_attempt_ids")+` WHERE id=$1)
+   AND r.started_at=(SELECT started_at FROM `+m.table("gateway_request_ids")+` WHERE id=a.request_id)
+ FOR SHARE OF r NOWAIT`, id).Scan(&request)
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "55P03") {
 			return llm.Failure("conflict", "request archived or being updated", 409)

@@ -105,8 +105,8 @@ func TestAdditiveUpgradePreservesExistingRunsAndOlderApplication(t *testing.T) {
 			source[entry.Name()] = &fstest.MapFile{Data: b}
 		}
 	}
-	source["20261123000200_expand.up.sql"] = &fstest.MapFile{Data: []byte("BEGIN; ALTER TABLE agent_runs ADD COLUMN rollout_note text; COMMIT;")}
-	source["20261123000200_expand.down.sql"] = &fstest.MapFile{Data: []byte("BEGIN; ALTER TABLE agent_runs DROP COLUMN rollout_note; COMMIT;")}
+	source["20261219000100_expand.up.sql"] = &fstest.MapFile{Data: []byte("BEGIN; ALTER TABLE agent_runs ADD COLUMN rollout_note text; COMMIT;")}
+	source["20261219000100_expand.down.sql"] = &fstest.MapFile{Data: []byte("BEGIN; ALTER TABLE agent_runs DROP COLUMN rollout_note; COMMIT;")}
 	next, e := migration.Open(ctx, dsn, migration.Options{Schema: schema, Source: source})
 	if e != nil {
 		t.Fatal(e)
@@ -245,7 +245,7 @@ func TestUpgradeKeepsAccountingHistoryAndEnforcesGlobalIDs(t *testing.T) {
 	must(e)
 	defer migr.Close()
 	must(migr.Up(ctx))
-	must(migr.Down(ctx, 2))
+	must(migr.Down(ctx, 3))
 	const insert = `INSERT INTO gateway_requests(id,tenant_id,project_id,principal_id,key_id,route,model,config_revision,deadline_at,started_at)
  VALUES('original','t','p','n','k','chat','small',1,now(),`
 	_, e = db.Exec(ctx, insert+`now()-interval '1 day');

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useMemo, useState, type FormEvent } from 'react'
 import { api, count, dateTime, moneyMicros, type DTO } from '../api/client'
 import { DataTable, ErrorNotice, Loading, Modal, PageHeader, Pagination, Panel, Status } from '../components'
 import { useAction, useList } from '../hooks'
@@ -11,7 +11,7 @@ export function Requests() {
  const [request,setRequest]=useState<DTO<'RequestRecord'>|null>(null),[attempt,setAttempt]=useState<DTO<'AttemptRecord'>|null>(null)
  return <>
   <PageHeader title="请求账本" description="只保存调用元数据；入口请求、上游执行、下游交付与用量完整性分别记录。不会把中断的 HTTP 200 当作完整成功。"/>
-  <div className="filters"><label>时间范围<select value={days} onChange={e=>setDays(e.target.value)}><option value="1">最近 24 小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option></select></label><label>项目 ID<input value={project} onChange={e=>setProject(e.target.value)} maxLength={128}/></label><label>逻辑模型<input value={model} onChange={e=>setModel(e.target.value)} maxLength={128}/></label><label>执行状态<select value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部</option><option value="completed">已完成</option><option value="failed">失败</option><option value="running">执行中</option></select></label><button onClick={()=>{query.first();setNow(new Date())}}>刷新</button></div>
+  <div className="filters"><label>时间范围<select value={days} onChange={e=>setDays(e.target.value)}><option value="1">最近 24 小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option></select></label><label>项目 ID<input value={project} onChange={e=>setProject(e.target.value)} maxLength={128}/></label><label>逻辑模型<input value={model} onChange={e=>setModel(e.target.value)} maxLength={128}/></label><label>执行状态<select value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部</option><option value="completed">已完成</option><option value="failed">失败</option><option value="running">执行中</option><option value="cancelled">已取消</option><option value="unknown">用量未知</option></select></label><button onClick={()=>{query.first();setNow(new Date())}}>刷新</button></div>
   <ErrorNotice error={query.error}/>
   <Panel title="入口请求">{query.isPending?<Loading/>:<DataTable rows={query.data?.data??[]} rowKey={r=>r.id} columns={[
    {label:'开始时间 / 请求 ID',cell:r=><>{dateTime(r.started_at)}<code className="sub">{r.id}</code></>},
@@ -21,12 +21,18 @@ export function Requests() {
    {label:'HTTP / 错误',cell:r=><>{r.http_status||'—'}<code className="sub">{r.error_code}</code></>},
    {label:'详情',cell:r=><button onClick={()=>setRequest(r)}>查看请求 {r.id}</button>},
   ]}/>}<Pagination cursor={query.cursor} nextCursor={query.data?.next_cursor} pending={query.isFetching} next={query.next} first={query.first}/></Panel>
-  {request&&!attempt&&<Modal title={`请求 ${request.id}`} onClose={()=>setRequest(null)}><dl className="detail-list"><dt>配置 / Key / Run</dt><dd>#{request.config_revision} / {request.key_id} / {request.run_id??'—'}</dd><dt>执行与交付</dt><dd><Status value={request.status}/> <Status value={request.delivery}/></dd></dl><AttemptList request={request.id} filters={filters} select={setAttempt}/></Modal>}
+  {request&&!attempt&&<Modal title={`请求 ${request.id}`} onClose={()=>setRequest(null)}><dl className="detail-list"><dt>配置 / Key / Run</dt><dd>#{request.config_revision} / {request.key_id} / {request.run_id??'—'}</dd><dt>执行与交付</dt><dd><Status value={request.status}/> <Status value={request.delivery}/></dd></dl><AttemptList request={request} select={setAttempt}/></Modal>}
   {attempt&&<AttemptDetail value={attempt} onClose={()=>setAttempt(null)}/>}
  </>
 }
-function AttemptList({request,filters,select}:{request:string;filters:string;select:(v:DTO<'AttemptRecord'>)=>void}) {
- const query=useList<DTO<'AttemptRecord'>>(`requests/${encodeURIComponent(request)}/attempts`,filters)
+function AttemptList({request,select}:{request:DTO<'RequestRecord'>;select:(v:DTO<'AttemptRecord'>)=>void}) {
+ const filters=useMemo(()=>{
+  const started=new Date(request.started_at).getTime()
+  const from=new Date(started-60000).toISOString()
+  const to=new Date(Math.max(Date.now(),started+86400000)).toISOString()
+  return new URLSearchParams({from,to}).toString()
+ },[request.started_at])
+ const query=useList<DTO<'AttemptRecord'>>(`requests/${encodeURIComponent(request.id)}/attempts`,filters)
  return <><ErrorNotice error={query.error}/>{query.isPending?<Loading/>:<DataTable rows={query.data?.data??[]} rowKey={r=>r.id} columns={[
   {label:'模型 / 部署',cell:r=><>{r.model}<code className="sub">{r.deployment}</code></>},
   {label:'Provider / 阶段',cell:r=><>{r.provider}<span className="sub">{r.phase}</span></>},

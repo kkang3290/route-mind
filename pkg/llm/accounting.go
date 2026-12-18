@@ -12,19 +12,35 @@ import (
 // CallMetadata is installed by a trusted application boundary, never decoded
 // from a model request. Empty metadata keeps the standalone Go library usable.
 type CallMetadata struct {
-	TenantID         string   `json:"tenant_id,omitempty"`
-	ProjectID        string   `json:"project_id,omitempty"`
-	PrincipalID      string   `json:"principal_id,omitempty"`
-	KeyID            string   `json:"key_id,omitempty"`
-	RequestID        string   `json:"request_id,omitempty"`
-	RunID            string   `json:"run_id,omitempty"`
-	OperationID      string   `json:"operation_id,omitempty"`
-	Revision         int64    `json:"revision,omitempty"`
-	AllowedModels    []string `json:"-"`
-	AllowedProviders []string `json:"-"`
-	Restricted       bool     `json:"-"`
-	DecisionModel    string   `json:"-"`
+	TenantID          string   `json:"tenant_id,omitempty"`
+	ProjectID         string   `json:"project_id,omitempty"`
+	PrincipalID       string   `json:"principal_id,omitempty"`
+	KeyID             string   `json:"key_id,omitempty"`
+	RequestID         string   `json:"request_id,omitempty"`
+	RunID             string   `json:"run_id,omitempty"`
+	OperationID       string   `json:"operation_id,omitempty"`
+	Revision          int64    `json:"revision,omitempty"`
+	AllowedModels     []string `json:"-"`
+	AllowedProviders  []string `json:"-"`
+	Restricted        bool     `json:"-"`
+	RestrictModels    bool     `json:"-"`
+	RestrictProviders bool     `json:"-"`
+	DecisionModel     string   `json:"-"`
 }
+
+func (m CallMetadata) AllowsModel(id string) bool {
+	if !m.Restricted && !m.RestrictModels {
+		return true
+	}
+	return slices.Contains(m.AllowedModels, id)
+}
+func (m CallMetadata) AllowsProvider(id string) bool {
+	if !m.Restricted && !m.RestrictProviders {
+		return true
+	}
+	return slices.Contains(m.AllowedProviders, id)
+}
+
 type callContext struct {
 	metadata CallMetadata
 	sequence *atomic.Uint64
@@ -43,22 +59,49 @@ func WithCallMetadata(ctx context.Context, m CallMetadata) context.Context {
 
 // RestrictCall narrows trusted context permissions; nested policy cannot widen them.
 func RestrictCall(ctx context.Context, models, providers []string) context.Context {
+	ctx = RestrictModels(ctx, models)
+	return RestrictProviders(ctx, providers)
+}
+
+// RestrictModels narrows allowed logical models without widening prior restrictions.
+func RestrictModels(ctx context.Context, models []string) context.Context {
 	m := Metadata(ctx)
-	intersect := func(old, next []string) []string {
-		if !m.Restricted {
-			return append([]string(nil), next...)
-		}
+	if !m.Restricted && !m.RestrictModels {
+		m.AllowedModels = append([]string(nil), models...)
+	} else {
 		out := []string{}
-		for _, id := range old {
-			if slices.Contains(next, id) {
+		for _, id := range m.AllowedModels {
+			if slices.Contains(models, id) {
 				out = append(out, id)
 			}
 		}
-		return out
+		m.AllowedModels = out
 	}
-	m.AllowedModels = intersect(m.AllowedModels, models)
-	m.AllowedProviders = intersect(m.AllowedProviders, providers)
-	m.Restricted = true
+	m.RestrictModels = true
+	if m.RestrictProviders {
+		m.Restricted = true
+	}
+	return WithCallMetadata(ctx, m)
+}
+
+// RestrictProviders narrows allowed upstream providers without widening prior restrictions.
+func RestrictProviders(ctx context.Context, providers []string) context.Context {
+	m := Metadata(ctx)
+	if !m.Restricted && !m.RestrictProviders {
+		m.AllowedProviders = append([]string(nil), providers...)
+	} else {
+		out := []string{}
+		for _, id := range m.AllowedProviders {
+			if slices.Contains(providers, id) {
+				out = append(out, id)
+			}
+		}
+		m.AllowedProviders = out
+	}
+	m.RestrictProviders = true
+	if m.RestrictModels {
+		m.Restricted = true
+	}
 	return WithCallMetadata(ctx, m)
 }
 func Metadata(ctx context.Context) CallMetadata {

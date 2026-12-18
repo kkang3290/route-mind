@@ -15,7 +15,6 @@ import (
 	"github.com/kkang3290/route-mind/internal/config"
 	"github.com/kkang3290/route-mind/pkg/agent"
 	"github.com/kkang3290/route-mind/pkg/llm"
-	"github.com/kkang3290/route-mind/pkg/llm/protocol"
 )
 
 type toolBinding struct {
@@ -152,6 +151,7 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 	}
 	run, duplicate, e := h.application(r).Store.Create(r.Context(), run, key, digest)
 	if e != nil {
+		_ = h.endInference(r, e)
 		writeError(w, "openai", e)
 		return
 	}
@@ -224,6 +224,7 @@ func (h *Handler) runResource(w http.ResponseWriter, r *http.Request) {
 	}
 	run, duplicate, e := h.application(r).Store.Resume(r.Context(), p.ID, id, in.Revision, key, digest, in.Results)
 	if e != nil {
+		_ = h.endInference(r, e)
 		writeError(w, "openai", e)
 		return
 	}
@@ -232,12 +233,14 @@ func (h *Handler) runResource(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.Run, duplicate, stream bool, status int) {
 	w.Header().Set("Location", "/v1/agent/runs/"+run.ID)
 	if duplicate {
-		if e := h.endInference(r, nil); e != nil {
-			writeError(w, "openai", e)
+		if stream {
+			conflict := llm.Failure("conflict", "stream replay is not supported; query the run Location", 409)
+			_ = h.endInference(r, conflict)
+			writeError(w, "openai", conflict)
 			return
 		}
-		if stream {
-			writeError(w, "openai", llm.Failure("conflict", "stream replay is not supported; query the run Location", 409))
+		if e := h.endInference(r, nil); e != nil {
+			writeError(w, "openai", e)
 			return
 		}
 		if err := writeJSON(w, 200, run.Snapshot()); err != nil {
@@ -256,8 +259,10 @@ func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.
 			case "text_delta":
 				if first && v.Text != "" {
 					first = false
+					elapsed := time.Since(lazy.at)
 					h.firstTokens.Add(1)
-					h.firstTokenNanos.Add(time.Since(lazy.at).Nanoseconds())
+					h.firstTokenNanos.Add(elapsed.Nanoseconds())
+					h.ttft.Observe(elapsed)
 				}
 				data, _ := json.Marshal(map[string]any{"type": "run.output_delta", "id": run.ID, "delta": v.Text})
 				_, e := fmt.Fprintf(lazy, "event: run.output_delta\ndata: %s\n\n", data)
@@ -276,8 +281,7 @@ func (h *Handler) advanceRun(w http.ResponseWriter, r *http.Request, run *agent.
 	if err != nil {
 		if lazy.started {
 			h.streamFailed(w, r, err)
-			data, _ := json.Marshal(protocol.ErrorPayload("openai", err))
-			_, _ = fmt.Fprintf(lazy, "event: error\ndata: %s\n\n", data)
+			_ = writeTerminalSSEError(w, "openai", true, err)
 		} else {
 			writeError(w, "openai", err)
 		}

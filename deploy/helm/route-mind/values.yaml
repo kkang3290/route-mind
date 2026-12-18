@@ -1,5 +1,9 @@
 image: route-mind:0.2.0
-existingSecret: route-mind-runtime
+imagePullPolicy: IfNotPresent
+imagePullSecrets: []
+# Optional ConfigMap containing a PEM CA bundle mounted at /etc/ssl/certs/route-mind-ca.crt
+caConfigMap: ""
+existingSecret: ""
 origin: https://gateway.example.com
 # Exact reverse proxy networks that overwrite or append X-Forwarded-For.
 trustedProxyCIDRs: []
@@ -8,14 +12,19 @@ ingress:
   className: nginx
   host: gateway.example.com
   tlsSecret: route-mind-tls
+networkPolicy:
+  enabled: false
+  ingressNamespaceSelector: {}
+  metricsNamespaceSelector: {}
 analytics: true
-otelEndpoint: http://otel-collector:4318
+# Set an HTTPS collector endpoint (e.g. https://otel-collector:4318) to enable OTLP export.
+otelEndpoint: ""
 # Requires a custom metrics adapter mapping the route_mind_active_requests gauge.
 customMetrics: false
 roles:
-  inference: {min: 6, max: 20, connections: 16, cpu: 1000m, memory: 1Gi}
-  admin: {min: 2, max: 5, connections: 8, cpu: 500m, memory: 512Mi}
-  worker: {min: 2, max: 4, connections: 6, cpu: 500m, memory: 512Mi}
+  inference: {existingSecret: route-mind-inference, min: 6, max: 20, connections: 16, cpu: 1000m, memory: 1Gi}
+  admin: {existingSecret: route-mind-admin, min: 2, max: 5, connections: 8, cpu: 500m, memory: 512Mi}
+  worker: {existingSecret: route-mind-worker, min: 2, max: 4, connections: 6, cpu: 500m, memory: 512Mi}
 config:
   coordination:
     mode: redis

@@ -3,8 +3,16 @@ export type DTO<K extends keyof components['schemas']> = components['schemas'][K
 export interface Page<T> { data: T[]; next_cursor?: string }
 
 export class ApiError extends Error {
- constructor(public status: number, public code: string, detail: string) {
-  super(status === 401 ? '会话已过期，请重新登录。' : status === 409 ? '数据已被其他操作修改，请刷新后重试。' : detail)
+ constructor(public status: number, public code: string, detail: string, preserveDetail = false) {
+  super(
+   preserveDetail
+    ? detail
+    : status === 401
+     ? '会话已过期，请重新登录。'
+     : status === 409 && code === 'conflict'
+      ? '数据已被其他操作修改，请刷新后重试。'
+      : detail,
+  )
  }
 }
 interface Options { method?: 'GET' | 'POST' | 'PUT'; body?: unknown; signal?: AbortSignal }
@@ -26,8 +34,9 @@ export class ApiClient {
   if (!response.ok) {
    let code = 'request_failed', message = '请求失败，请稍后重试。'
    try { const error = (await response.json()).error; if (typeof error?.code === 'string') code = error.code; if (typeof error?.message === 'string') message = error.message } catch { /* never render upstream HTML */ }
-   if (response.status === 401) { this.csrf = null; window.dispatchEvent(new Event('route-mind:session-expired')) }
-   throw new ApiError(response.status, code, message)
+   const authProbe = path === 'auth/login' || path === 'auth/session' || path === 'auth/activate'
+   if (response.status === 401 && !authProbe) { this.csrf = null; window.dispatchEvent(new Event('route-mind:session-expired')) }
+   throw new ApiError(response.status, code, message, path === 'auth/login' && response.status === 401)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>

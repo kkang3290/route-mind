@@ -166,20 +166,24 @@ func (s *Store) Create(parent context.Context, r *agent.Run, key, digest string)
 	}
 	// Distribute the exact configured capacity, including the remainder.
 	var bucket int
-	claim := func() error {
+	claim := func(skipLocked bool) error {
+		lockMode := "FOR UPDATE SKIP LOCKED"
+		if !skipLocked {
+			lockMode = "FOR UPDATE"
+		}
 		return tx.QueryRow(ctx, `WITH candidate AS (
  SELECT bucket FROM `+s.table("gateway_run_slots")+` WHERE total < ($1::bigint/64)+CASE WHEN bucket<$1%64 THEN 1 ELSE 0 END
- ORDER BY (bucket+(hashtext($2)::bigint & 63))%64 LIMIT 1 FOR UPDATE SKIP LOCKED)
+ ORDER BY (bucket+(hashtext($2)::bigint & 63))%64 LIMIT 1 `+lockMode+`)
  UPDATE `+s.table("gateway_run_slots")+` SET total=total+1 WHERE bucket IN (SELECT bucket FROM candidate) RETURNING bucket`, s.options.MaxRuns, r.ID).Scan(&bucket)
 	}
-	e = claim()
+	e = claim(true)
 	if errors.Is(e, pgx.ErrNoRows) {
 		// Reuse the same locked cleanup and slot-release trigger as the
 		// background worker. A full slot table must not pin expired Runs.
 		if err := s.reapTx(ctx, tx, 1); err != nil {
 			return nil, false, err
 		}
-		e = claim()
+		e = claim(false)
 	}
 	if errors.Is(e, pgx.ErrNoRows) {
 		return nil, false, llm.Failure("overloaded", "retained run capacity reached", 503)

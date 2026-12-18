@@ -5,6 +5,7 @@ import (
 	"github.com/kkang3290/route-mind/pkg/llm"
 	"github.com/kkang3290/route-mind/pkg/llm/protocol"
 	"net/http"
+	"time"
 )
 
 func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
@@ -31,16 +32,15 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 	if e == nil {
 		e = llm.ContextError(r.Context())
 	}
+	if e == nil {
+		b, e = protocol.EncodeEmbeddingResponse(out)
+	}
 	e = h.endInference(r, e)
 	if e != nil {
 		writeError(w, "openai", e)
 		return
 	}
-	b, e = protocol.EncodeEmbeddingResponse(out)
-	if e != nil {
-		writeError(w, "openai", e)
-		return
-	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Duration(h.options.Server.WriteSeconds) * time.Second))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	if _, e = w.Write(b); e != nil {

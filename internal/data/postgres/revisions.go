@@ -77,47 +77,61 @@ func (m *Managed) stateForUpdate(ctx context.Context, tx pgx.Tx, expected int64)
 	}
 	return s, nil
 }
-func (m *Managed) validateBindings(ctx context.Context, tx pgx.Tx, d cp.Document) error {
+func (m *Managed) extractBindings(d cp.Document) (map[string]llm.Deployment, error) {
 	c, e := llm.NewCatalog(d.Models)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	current := map[string]llm.Deployment{}
 	for _, model := range c.Models() {
 		for _, v := range model.Deployments {
 			if old, ok := current[v.ID]; ok && (old.Provider != v.Provider || old.Upstream != v.Upstream || old.Resource != v.Resource) {
-				return llm.Invalid("deployment ID has multiple upstream bindings")
+				return nil, llm.Invalid("deployment ID has multiple upstream bindings")
 			}
 			current[v.ID] = v
 		}
 	}
-	rows, e := tx.Query(ctx, "SELECT document FROM "+m.table("gateway_revisions")+" WHERE state='published'")
+	return current, nil
+}
+func (m *Managed) validateBindings(ctx context.Context, tx pgx.Tx, d cp.Document) error {
+	current, e := m.extractBindings(d)
+	if e != nil {
+		return e
+	}
+	if len(current) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(current))
+	for id := range current {
+		ids = append(ids, id)
+	}
+	rows, e := tx.Query(ctx, "SELECT deployment_id,provider,upstream,resource FROM "+m.table("gateway_deployment_bindings")+" WHERE deployment_id=ANY($1::text[])", ids)
 	if e != nil {
 		return e
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var data []byte
-		if e = rows.Scan(&data); e != nil {
+		var id, provider, upstream, resource string
+		if e = rows.Scan(&id, &provider, &upstream, &resource); e != nil {
 			return e
 		}
-		var old cp.Document
-		if e = json.Unmarshal(data, &old); e != nil {
-			return e
-		}
-		historical, e := llm.NewCatalog(old.Models)
-		if e != nil {
-			return e
-		}
-		for _, model := range historical.Models() {
-			for _, v := range model.Deployments {
-				if n, ok := current[v.ID]; ok && (n.Provider != v.Provider || n.Resource != v.Resource || n.Upstream != v.Upstream) {
-					return llm.Failure("conflict", "deployment binding is immutable; create a new deployment ID", 409)
-				}
-			}
+		if n, ok := current[id]; ok && (n.Provider != provider || n.Resource != resource || n.Upstream != upstream) {
+			return llm.Failure("conflict", "deployment binding is immutable; create a new deployment ID", 409)
 		}
 	}
 	return rows.Err()
+}
+func (m *Managed) recordBindings(ctx context.Context, tx pgx.Tx, d cp.Document) error {
+	current, e := m.extractBindings(d)
+	if e != nil {
+		return e
+	}
+	for _, v := range current {
+		if _, e = tx.Exec(ctx, "INSERT INTO "+m.table("gateway_deployment_bindings")+"(deployment_id,provider,upstream,resource) VALUES($1,$2,$3,$4) ON CONFLICT(deployment_id) DO NOTHING", v.ID, v.Provider, v.Upstream, v.Resource); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 // ValidateRevision checks both document safety and historical immutable bindings.
@@ -141,10 +155,6 @@ func (m *Managed) Publish(parent context.Context, id, version, expectedState int
 	var s cp.State
 	e := m.tx(parent, func(ctx context.Context, tx pgx.Tx) error {
 		var e error
-		s, e = m.stateForUpdate(ctx, tx, expectedState)
-		if e != nil {
-			return e
-		}
 		r, e := m.revision(ctx, tx, id)
 		if e != nil {
 			return e
@@ -153,6 +163,10 @@ func (m *Managed) Publish(parent context.Context, id, version, expectedState int
 			return llm.Failure("conflict", "draft changed or was already published", 409)
 		}
 		if e = m.ValidateDocument(r.Document); e != nil {
+			return e
+		}
+		s, e = m.stateForUpdate(ctx, tx, expectedState)
+		if e != nil {
 			return e
 		}
 		if e = m.validateBindings(ctx, tx, r.Document); e != nil {
@@ -164,6 +178,9 @@ func (m *Managed) Publish(parent context.Context, id, version, expectedState int
 		}
 		if tag.RowsAffected() != 1 {
 			return llm.Failure("conflict", "draft changed during validation", 409)
+		}
+		if e = m.recordBindings(ctx, tx, r.Document); e != nil {
+			return e
 		}
 		previous := s.DesiredRevision
 		if e = tx.QueryRow(ctx, "UPDATE "+m.table("gateway_state")+" SET desired_revision=$1,revision=revision+1,updated_at=now() WHERE id=1 RETURNING revision,desired_revision,resource_epoch,draining,updated_at", id).Scan(&s.Revision, &s.DesiredRevision, &s.ResourceEpoch, &s.Draining, &s.UpdatedAt); e != nil {

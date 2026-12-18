@@ -1,8 +1,9 @@
 # Offline Redis multi-instance demo; no real/paid Provider calls.
 # Start PostgreSQL/migrations as in README, then:
 # docker compose --profile redis up -d --wait redis
-# REDIS_URL=redis://127.0.0.1:56379/0 bin/route-mind -conf configs/redis.example.yaml
-# For a second instance copy this file and change ONLY server.address to :8001.
+# REDIS_URL=redis://127.0.0.1:56379/0 bin/route-mind bootstrap -conf configs/redis.example.yaml
+# REDIS_URL=redis://127.0.0.1:56379/0 bin/route-mind serve -conf configs/redis.example.yaml
+# For a second instance copy this file and change ONLY server.address to 127.0.0.1:8001.
 # Both instances require the same namespace/policy. See docs/multi-instance.md.
 server:
   address: 127.0.0.1:8000

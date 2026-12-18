@@ -14,10 +14,13 @@ type ServerTool struct {
 	Spec    ToolSpec
 	Execute func(context.Context, json.RawMessage) (string, error)
 }
-type ToolRegistry struct{ tools map[string]ServerTool }
+type ToolRegistry struct {
+	tools   map[string]ServerTool
+	schemas map[string]*jsonschema.Schema
+}
 
 func NewToolRegistry(tools []ServerTool) (*ToolRegistry, error) {
-	r := &ToolRegistry{tools: map[string]ServerTool{}}
+	r := &ToolRegistry{tools: map[string]ServerTool{}, schemas: map[string]*jsonschema.Schema{}}
 	for _, t := range tools {
 		if t.Spec.Executor != "server" || t.Spec.Version == "" || t.Spec.Definition.Name == "" || t.Execute == nil {
 			return nil, llm.Invalid("invalid server tool registration")
@@ -25,11 +28,13 @@ func NewToolRegistry(tools []ServerTool) (*ToolRegistry, error) {
 		if _, ok := r.tools[t.Spec.Definition.Name]; ok {
 			return nil, llm.Invalid("duplicate server tool")
 		}
-		if _, e := compileSchema(t.Spec.Definition.Parameters); e != nil {
+		compiled, e := compileSchema(t.Spec.Definition.Parameters)
+		if e != nil {
 			return nil, e
 		}
 		t.Spec.Definition.Parameters = append(json.RawMessage(nil), t.Spec.Definition.Parameters...)
 		r.tools[t.Spec.Definition.Name] = t
+		r.schemas[t.Spec.Definition.Name] = compiled
 	}
 	return r, nil
 }
@@ -50,6 +55,13 @@ func (r *ToolRegistry) get(name string) (ServerTool, bool) {
 	return t, ok
 }
 
+func (r *ToolRegistry) schema(name string) *jsonschema.Schema {
+	if r == nil {
+		return nil
+	}
+	return r.schemas[name]
+}
+
 func compileSchema(data json.RawMessage) (*jsonschema.Schema, error) {
 	s, e := schema.Compile(data)
 	if e != nil {
@@ -57,10 +69,14 @@ func compileSchema(data json.RawMessage) (*jsonschema.Schema, error) {
 	}
 	return s, nil
 }
-func validateArgs(spec ToolSpec, args json.RawMessage) error {
-	s, e := compileSchema(spec.Definition.Parameters)
-	if e != nil {
-		return e
+func validateArgs(spec ToolSpec, cached *jsonschema.Schema, args json.RawMessage) error {
+	s := cached
+	if s == nil {
+		var e error
+		s, e = compileSchema(spec.Definition.Parameters)
+		if e != nil {
+			return e
+		}
 	}
 	if schema.Validate(s, args) != nil {
 		return llm.Invalid("tool arguments do not match schema or exceed complexity limits")

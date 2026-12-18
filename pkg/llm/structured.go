@@ -1,9 +1,12 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
-	"github.com/kkang3290/route-mind/pkg/schema"
 	"regexp"
+
+	"github.com/kkang3290/route-mind/pkg/schema"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // The version identifies the adapter contract, not an arbitrary prompt emulation.
@@ -19,7 +22,18 @@ type ResponseFormat struct {
 	JSONSchema *JSONSchema `json:"json_schema,omitempty"`
 }
 
-var schemaName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var (
+	schemaName       = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	jsonObjectSchema = mustCompileObjectSchema()
+)
+
+func mustCompileObjectSchema() *jsonschema.Schema {
+	s, err := schema.Compile([]byte(`{"type":"object"}`))
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
 
 func (f *ResponseFormat) Validate() error {
 	if f == nil {
@@ -35,7 +49,11 @@ func (f *ResponseFormat) Validate() error {
 		if f.JSONSchema == nil || !f.JSONSchema.Strict || !schemaName.MatchString(f.JSONSchema.Name) {
 			return Invalid("schema output requires a name and strict=true")
 		}
-		if _, e := schema.Compile(f.JSONSchema.Schema); e != nil {
+		trimmed := bytes.TrimSpace(f.JSONSchema.Schema)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return Invalid("output schema must be a JSON object")
+		}
+		if _, e := schema.Compile(trimmed); e != nil {
 			return Invalid("output schema is invalid or exceeds safe complexity")
 		}
 		return nil
@@ -69,14 +87,17 @@ func validateStructured(r Request, v Response) error {
 		}
 	}
 	raw := []byte(v.Text())
-	var s []byte
+	var compiled *jsonschema.Schema
 	if r.ResponseFormat.Type == "json_object" {
-		s = []byte(`{"type":"object"}`)
+		compiled = jsonObjectSchema
 	} else {
-		s = r.ResponseFormat.JSONSchema.Schema
+		var e error
+		compiled, e = schema.Compile(r.ResponseFormat.JSONSchema.Schema)
+		if e != nil {
+			return Failure("invalid_structured_output", "model output does not match requested JSON format", 502)
+		}
 	}
-	compiled, e := schema.Compile(s)
-	if e != nil || schema.Validate(compiled, raw) != nil {
+	if schema.Validate(compiled, raw) != nil {
 		return Failure("invalid_structured_output", "model output does not match requested JSON format", 502)
 	}
 	return nil

@@ -1,18 +1,18 @@
 import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
 import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query'
 import { api, ApiError, type DTO } from './api/client'
 import { ErrorNotice, Loading, PageHeader } from './components'
-import { Overview } from './pages/Overview'
-import { Entities } from './pages/Entities'
-import { Keys } from './pages/Keys'
-import { Connections } from './pages/Connections'
-import { Models } from './pages/Models'
-import { Policies } from './pages/Policies'
-import { Requests } from './pages/Requests'
-import { Revisions } from './pages/Revisions'
-import { Audit } from './pages/Audit'
 
+const Overview = lazy(() => import('./pages/Overview').then((m) => ({ default: m.Overview })))
+const Entities = lazy(() => import('./pages/Entities').then((m) => ({ default: m.Entities })))
+const Keys = lazy(() => import('./pages/Keys').then((m) => ({ default: m.Keys })))
+const Connections = lazy(() => import('./pages/Connections').then((m) => ({ default: m.Connections })))
+const Models = lazy(() => import('./pages/Models').then((m) => ({ default: m.Models })))
+const Policies = lazy(() => import('./pages/Policies').then((m) => ({ default: m.Policies })))
+const Requests = lazy(() => import('./pages/Requests').then((m) => ({ default: m.Requests })))
+const Revisions = lazy(() => import('./pages/Revisions').then((m) => ({ default: m.Revisions })))
+const Audit = lazy(() => import('./pages/Audit').then((m) => ({ default: m.Audit })))
 const Workspace = lazy(() => import('./pages/Workspace'))
 const workNav = [
   ['organization', '▤', '成员与权限'],
@@ -49,14 +49,16 @@ export function App() {
   )
   return (
     <QueryClientProvider client={client}>
-      <SessionShell clear={() => client.clear()} />
+      <SessionShell />
     </QueryClientProvider>
   )
 }
-function SessionShell({ clear }: { clear: () => void }) {
+function SessionShell() {
+  const queryClient = useQueryClient()
   const [session, setSession] = useState<DTO<'Session'> | null>(null),
     [checking, setChecking] = useState(true),
-    [error, setError] = useState<Error | null>(null)
+    [error, setError] = useState<Error | null>(null),
+    [activatedNotice, setActivatedNotice] = useState(false)
   const [credential, setCredential] = useState(''),
     [pending, setPending] = useState(false)
   const location = useLocation()
@@ -68,7 +70,11 @@ function SessionShell({ clear }: { clear: () => void }) {
     const expired = () => {
       api.csrf = null
       setSession(null)
-      clear()
+      setAccount('')
+      setCode('')
+      setActivate(false)
+      setError(null)
+      queryClient.clear()
     }
     window.addEventListener('route-mind:session-expired', expired)
     void api
@@ -77,7 +83,11 @@ function SessionShell({ clear }: { clear: () => void }) {
         api.csrf = s.csrf_token ?? null
         setSession(s)
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (controller.signal.aborted) return
+        if (err instanceof ApiError && err.status === 401) return
+        setError(err instanceof Error ? err : new Error('无法连接管理服务，请稍后重试。'))
+      })
       .finally(() => {
         if (!controller.signal.aborted) setChecking(false)
       })
@@ -85,11 +95,12 @@ function SessionShell({ clear }: { clear: () => void }) {
       controller.abort()
       window.removeEventListener('route-mind:session-expired', expired)
     }
-  }, [clear])
+  }, [queryClient])
   async function login(e: FormEvent) {
     e.preventDefault()
     setPending(true)
     setError(null)
+    setActivatedNotice(false)
     try {
       if (activate) {
         await api.request('auth/activate', {
@@ -98,6 +109,7 @@ function SessionShell({ clear }: { clear: () => void }) {
         })
         setActivate(false)
         setCode('')
+        setActivatedNotice(true)
         return
       }
       const s = await api.data<DTO<'Session'>>('auth/login', {
@@ -115,13 +127,24 @@ function SessionShell({ clear }: { clear: () => void }) {
   }
   async function logout() {
     setPending(true)
+    setError(null)
     try {
       await api.request('auth/logout', { method: 'POST' })
       api.csrf = null
       setSession(null)
-      clear()
+      setAccount('')
+      setCode('')
+      setActivate(false)
+      queryClient.clear()
     } catch (e) {
-      setError(e instanceof Error ? e : new Error('退出失败'))
+      if (e instanceof ApiError && e.status === 401) {
+        api.csrf = null
+        setSession(null)
+        setAccount('')
+        queryClient.clear()
+      } else {
+        setError(e instanceof Error ? e : new Error('退出失败'))
+      }
     } finally {
       setPending(false)
     }
@@ -143,6 +166,11 @@ function SessionShell({ clear }: { clear: () => void }) {
               ? '输入管理员提供的一次性激活码。设置密码后请重新登录。'
               : '使用个人账号登录。首次配置可留空登录名并使用管理员凭据。'}
           </p>
+          {activatedNotice && (
+            <div className="notice" role="status">
+              账号已激活，请使用新密码登录。
+            </div>
+          )}
           <form onSubmit={login}>
             {activate ? (
               <label>
@@ -210,6 +238,7 @@ function SessionShell({ clear }: { clear: () => void }) {
     path === 'personal'
       ? grants.length > 0
       : platform ||
+        perms.includes('tenant.manage') ||
         (path === 'analytics'
           ? perms.includes('analytics.read')
           : path === 'activity'
@@ -273,52 +302,54 @@ function SessionShell({ clear }: { clear: () => void }) {
         </header>
         <main id="main" className="page">
           <ErrorNotice error={error} />
-          <Routes>
-            {work.map(([path]) => (
-              <Route key={path} path={'/' + path} element={panel(path)} />
-            ))}
-            <Route
-              path="/"
-              element={
-                platform ? (
-                  <Overview />
-                ) : grants.length ? (
-                  <Navigate to="/personal" replace />
-                ) : (
-                  panel('personal')
-                )
-              }
-            />
-            {platform && (
-              <>
-                {(['tenants', 'projects', 'principals'] as const).map(
-                  (kind) => (
-                    <Route
-                      key={kind}
-                      path={`/${kind}`}
-                      element={<Entities key={kind} kind={kind} />}
-                    />
-                  ),
-                )}
-                <Route path="/keys" element={<Keys />} />
-                <Route path="/connections" element={<Connections />} />
-                <Route path="/models" element={<Models />} />
-                <Route path="/policies" element={<Policies />} />
-                <Route path="/requests" element={<Requests />} />
-                <Route path="/revisions" element={<Revisions />} />
-                <Route path="/audit" element={<Audit />} />
-              </>
-            )}
-            <Route
-              path="*"
-              element={
-                <PageHeader
-                  title="页面不存在"
-                  description="请从导航选择可用页面。未知 API 始终返回 JSON 错误。"
-                />
-              }
-            />
-          </Routes>
+          <Suspense fallback={<Loading />}>
+            <Routes>
+              {work.map(([path]) => (
+                <Route key={path} path={'/' + path} element={panel(path)} />
+              ))}
+              <Route
+                path="/"
+                element={
+                  platform ? (
+                    <Overview />
+                  ) : grants.length ? (
+                    <Navigate to="/personal" replace />
+                  ) : (
+                    panel('personal')
+                  )
+                }
+              />
+              {platform && (
+                <>
+                  {(['tenants', 'projects', 'principals'] as const).map(
+                    (kind) => (
+                      <Route
+                        key={kind}
+                        path={`/${kind}`}
+                        element={<Entities key={kind} kind={kind} />}
+                      />
+                    ),
+                  )}
+                  <Route path="/keys" element={<Keys />} />
+                  <Route path="/connections" element={<Connections />} />
+                  <Route path="/models" element={<Models />} />
+                  <Route path="/policies" element={<Policies />} />
+                  <Route path="/requests" element={<Requests />} />
+                  <Route path="/revisions" element={<Revisions />} />
+                  <Route path="/audit" element={<Audit />} />
+                </>
+              )}
+              <Route
+                path="*"
+                element={
+                  <PageHeader
+                    title="页面不存在"
+                    description="请从导航选择可用页面。未知 API 始终返回 JSON 错误。"
+                  />
+                }
+              />
+            </Routes>
+          </Suspense>
         </main>
         <footer>
           Route Mind <span>明确权限 · 可核对用量 · 可追溯配置</span>

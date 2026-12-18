@@ -53,3 +53,20 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning}
             exp_annotations: {summary: '推理在上游调用之外的 P99 耗时超过 150 ms'}
+  - interval: 1m
+    input_series:
+      - series: 'route_mind_coordination_errors_total'
+        values: '0+1x10'
+      - series: 'route_mind_dispatch_rejections_total{model="small",deployment="d1",phase="direct",error="circuit_open"}'
+        values: '0+2x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CoordinationErrors
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: {summary: 'Redis 多实例协调出错或发生租约丢失'}
+      - eval_time: 5m
+        alertname: UpstreamCircuitsOpen
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: '上游 Deployment 熔断开启并正在拒绝派发'}

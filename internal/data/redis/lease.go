@@ -145,7 +145,7 @@ func (p *lease) Complete(outcome llm.AttemptOutcome) error {
 			err = prior
 		} else if cause := llm.ContextError(p.ctx); cause != nil {
 			err = cause
-		} else if !time.Now().Before(p.until) {
+		} else if err != nil && !time.Now().Before(p.until) {
 			err = lostLease()
 		}
 		p.result = err

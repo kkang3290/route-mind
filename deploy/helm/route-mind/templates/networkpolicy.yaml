@@ -1,0 +1,30 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- range $role,$limits := .Values.roles }}
+{{- $name := printf "%s-%s" $.Release.Name $role }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ $name }}}
+spec:
+  podSelector:
+    matchLabels: {app: {{ $name }}}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 9090}
+      {{- with $.Values.networkPolicy.metricsNamespaceSelector }}
+      from:
+        - namespaceSelector:
+{{ toYaml . | indent 12 }}
+      {{- end }}
+    {{- if ne $role "worker" }}
+    - ports:
+        - {protocol: TCP, port: 8000}
+      {{- with $.Values.networkPolicy.ingressNamespaceSelector }}
+      from:
+        - namespaceSelector:
+{{ toYaml . | indent 12 }}
+      {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

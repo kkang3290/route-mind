@@ -2,7 +2,7 @@ groups:
   - name: route-mind
     rules:
       - alert: RouteMindUnavailable
-        expr: up{job="route-mind"} == 0 or route_mind_pg_available == 0
+        expr: absent(up{job="route-mind"}) or up{job="route-mind"} == 0 or route_mind_pg_available == 0
         for: 1m
         labels: {severity: critical}
         annotations: {summary: '网关指标采集或数据库探测失败'}
@@ -45,3 +45,18 @@ groups:
         expr: sum(increase(route_mind_unknown_usage_attempts_total[5m])) > 0
         labels: {severity: warning}
         annotations: {summary: '存在未知用量，请核对预留和上游记录'}
+      - alert: CoordinationErrors
+        expr: sum(increase(route_mind_coordination_errors_total[5m])) > 0 or sum(increase(route_mind_coordination_lease_lost_total[5m])) > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: 'Redis 多实例协调出错或发生租约丢失'}
+      - alert: Http5xxErrors
+        expr: sum(rate(route_mind_http_5xx_total[5m])) > 0.1
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: 'HTTP 5xx 错误率持续升高（含管理与辅助接口）'}
+      - alert: UpstreamCircuitsOpen
+        expr: sum(increase(route_mind_dispatch_rejections_total{error="circuit_open"}[5m])) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: '上游 Deployment 熔断开启并正在拒绝派发'}

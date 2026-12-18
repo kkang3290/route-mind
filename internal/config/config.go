@@ -205,9 +205,10 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 	if e != nil {
 		return nil, fmt.Errorf("invalid HTTP listen address")
 	}
+	isProd := strings.EqualFold(strings.TrimSpace(env("APP_ENV")), "production")
 	ip := net.ParseIP(host)
-	if s.AllowInsecureLocal && (ip == nil || !ip.IsLoopback()) {
-		return nil, fmt.Errorf("unauthenticated development mode requires a literal loopback listen address")
+	if s.AllowInsecureLocal && (isProd || ip == nil || !ip.IsLoopback()) {
+		return nil, fmt.Errorf("unauthenticated development mode requires a literal loopback listen address outside production")
 	}
 	defaultInt(&s.MaxBodyBytes, 1<<20)
 	defaultInt(&s.RequestSeconds, 180)
@@ -287,15 +288,22 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 		providerResources[p.ID] = p.Resource
 		if p.BaseURL != "" {
 			u, e := url.Parse(p.BaseURL)
-			if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			if e != nil || u.Opaque != "" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 				return nil, fmt.Errorf("invalid provider base URL")
 			}
 			if u.Scheme != "https" {
 				ip := net.ParseIP(u.Hostname())
-				if u.Scheme != "http" || !p.AllowHTTP || (u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback())) {
+				if u.Scheme != "http" || !p.AllowHTTP || isProd || (u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback())) {
 					return nil, fmt.Errorf("provider requires HTTPS; plaintext is explicit loopback development only")
 				}
 			}
+		}
+		if c.App.Role == "admin" || c.App.Role == "worker" {
+			// Non-inference roles never call upstream providers and should not hold provider secrets.
+			if p.KeyEnv == "" {
+				return nil, fmt.Errorf("missing provider credential reference")
+			}
+			continue
 		}
 		key, e := secret(env, p.KeyEnv)
 		if e != nil {
@@ -498,10 +506,11 @@ func loadConfiguration(path string, env func(string) string, importing bool) (*R
 	if e != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Hostname() == "" {
 		return nil, fmt.Errorf("database URL must be a PostgreSQL URL")
 	}
-	if !d.AllowInsecure && u.Query().Get("sslmode") != "verify-full" {
+	sslModes := u.Query()["sslmode"]
+	if !d.AllowInsecure && (len(sslModes) != 1 || sslModes[0] != "verify-full") {
 		return nil, fmt.Errorf("database TLS requires sslmode=verify-full unless explicitly configured for insecure development")
 	}
-	if d.AllowInsecure && env("APP_ENV") == "production" {
+	if d.AllowInsecure && isProd {
 		return nil, fmt.Errorf("insecure database transport is forbidden in production")
 	}
 	r.Config = c

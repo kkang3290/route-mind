@@ -76,7 +76,15 @@ func (h *Handler) managedContext(r *http.Request) (*http.Request, config.Princip
 	return r.WithContext(llm.WithCallMetadata(c, md)), config.Principal{ID: md.PrincipalID, Models: id.Models, Providers: id.Providers, AllowAgent: id.AllowAgent, ServerTools: id.ServerTools}, nil
 }
 func (h *Handler) beginInference(r *http.Request, model string, stream bool, run string) (*http.Request, error) {
+	rec, _ := r.Context().Value(recordKey{}).(*requestRecord)
 	if h.options.Managed == nil {
+		if rec != nil {
+			rec.started = true
+			if stream {
+				rec.stream = true
+				h.streams.Add(1)
+			}
+		}
 		return r, nil
 	}
 	id, ok := r.Context().Value(identityKey{}).(cp.Identity)
@@ -88,7 +96,6 @@ func (h *Handler) beginInference(r *http.Request, model string, stream bool, run
 	if e := h.options.Managed.StartRequest(r.Context(), id, cp.RequestStart{ID: md.RequestID, Route: route(r), Model: model, RunID: run, Revision: md.Revision, Stream: stream, Deadline: deadline}); e != nil {
 		return r, e
 	}
-	rec := r.Context().Value(recordKey{}).(*requestRecord)
 	rec.started = true
 	if stream {
 		rec.stream = true
@@ -98,16 +105,18 @@ func (h *Handler) beginInference(r *http.Request, model string, stream bool, run
 	return r.WithContext(llm.WithCallMetadata(r.Context(), md)), nil
 }
 func (h *Handler) endInference(r *http.Request, err error) error {
-	if h.options.Managed == nil {
-		return err
-	}
-	rec := r.Context().Value(recordKey{}).(*requestRecord)
-	if !rec.started || rec.ended {
+	rec, _ := r.Context().Value(recordKey{}).(*requestRecord)
+	if rec == nil || !rec.started || rec.ended {
 		return err
 	}
 	if rec.stream {
 		rec.stream = false
 		h.streams.Add(-1)
+	}
+	if h.options.Managed == nil {
+		rec.ended = true
+		rec.failure = err
+		return err
 	}
 	status, code, httpStatus := "completed", "", 200
 	if err != nil {

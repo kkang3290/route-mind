@@ -50,11 +50,11 @@ Redis URL 仅从 `coordination.url_env` 指定的环境变量读取，排除配�
 
 ### ACL 与容量
 
-生产使用专用 ACL 身份，key pattern 限定为 `~route-mind:{YOUR_NAMESPACE}:*`。运行身份所需命令为：
+生产使用专用 ACL 身份，key pattern 限定为 `~route-mind:{YOUR_NAMESPACE}:*`（若启用 `coordination.request_shard_envs`，还须授权分片键空间 `~route-mind:{YOUR_NAMESPACE-req-*}:*`）。运行身份所需命令为：
 
 - 连接：`HELLO`、认证所需 `AUTH`、非零 DB 时的 `SELECT`。
-- 初始化/就绪：`SETNX`、`GET`。
-- 脚本：`EVALSHA`、`EVAL`，及脚本内部 `TYPE TIME ZREMRANGEBYSCORE ZREVRANGE ZRANGE ZSCORE ZCARD ZADD ZREM PEXPIREAT PEXPIRE HGET HMGET HSET HDEL EXISTS DEL`。
+- 初始化/就绪：`SET`（`go-redis` 的 `SetNX` 实际发送 `SET key val NX`）、`GET`。
+- 脚本：`EVALSHA`、`EVAL`，及脚本内部 `TYPE TIME ZREMRANGEBYSCORE ZREVRANGE ZRANGE ZSCORE ZCARD ZADD ZREM PEXPIREAT PEXPIRE HGET HMGET HSET HDEL EXISTS DEL GET INCR EXPIRE TTL`。
 
 ACL 必须同时允许脚本调用及其中的数据命令；不需要 SCRIPT FLUSH、FLUSHDB、FLUSHALL、CONFIG、ACL 管理、KEYS 或 SCAN。测试清理和策略变更用独立运维身份。不要给业务身份 `+@all`。部署前在专用环境验证最终 ACL 与客户端版本；认证/ACL/脚本错误都按协调不可用拒绝，不回退本地。
 

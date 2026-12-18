@@ -61,12 +61,26 @@ func (m *Managed) Session(parent context.Context, token, epoch, csrf string, idl
 	if csrf != "" && subtle.ConstantTimeCompare([]byte(computed), []byte(csrf)) != 1 {
 		return s, llm.Failure("permission_denied", "invalid CSRF token", 403)
 	}
-	e := m.db.QueryRow(ctx, "UPDATE "+m.table("gateway_sessions")+" SET idle_until=LEAST(expires_at,clock_timestamp()+$4*interval '1 second') WHERE digest=$1 AND credential_epoch=$2 AND csrf_digest=$3 AND NOT revoked AND idle_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING id,expires_at,coalesce(user_id,'')", cp.Digest(token), epoch, cp.Digest(computed), int64(idle.Seconds())).Scan(&s.ID, &s.ExpiresAt, &s.UserID)
+	digest, csrfDigest := cp.Digest(token), cp.Digest(computed)
+	var idleUntil, dbNow time.Time
+	e := m.db.QueryRow(ctx, "SELECT id,expires_at,idle_until,coalesce(user_id,''),clock_timestamp() FROM "+m.table("gateway_sessions")+" WHERE digest=$1 AND credential_epoch=$2 AND csrf_digest=$3 AND NOT revoked AND idle_until>clock_timestamp() AND expires_at>clock_timestamp()", digest, epoch, csrfDigest).Scan(&s.ID, &s.ExpiresAt, &idleUntil, &s.UserID, &dbNow)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return s, llm.Failure("unauthorized", "invalid or expired admin session", 401)
 	}
 	if e != nil {
 		return s, managedErr(e)
+	}
+	// Throttle idle_until extensions to avoid serializing parallel SPA reads on
+	// the same session row while preserving exact idle expiry semantics.
+	target := dbNow.Add(idle)
+	if target.After(s.ExpiresAt) {
+		target = s.ExpiresAt
+	}
+	throttle := min(time.Minute, idle/4)
+	if target.Sub(idleUntil) >= throttle {
+		if _, e = m.db.Exec(ctx, "UPDATE "+m.table("gateway_sessions")+" SET idle_until=LEAST(expires_at,clock_timestamp()+$4*interval '1 second') WHERE digest=$1 AND credential_epoch=$2 AND csrf_digest=$3 AND NOT revoked AND idle_until>clock_timestamp() AND expires_at>clock_timestamp()", digest, epoch, csrfDigest, int64(idle.Seconds())); e != nil {
+			return s, managedErr(e)
+		}
 	}
 	s.CSRFToken = computed
 	e = m.loadAccess(ctx, &s)

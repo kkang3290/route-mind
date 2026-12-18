@@ -53,6 +53,7 @@ services:
     command: [psql, -v, ON_ERROR_STOP=1, -f, /work/grants.sql]
     depends_on:
       postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
   app:
     profiles: [app]
     build: {context: ., target: runtime}
@@ -77,5 +78,6 @@ services:
     command: [bootstrap, -conf, /app/config.yaml]
     depends_on:
       postgres: {condition: service_healthy}
+      db-grant: {condition: service_completed_successfully}
 volumes:
   postgres-data:

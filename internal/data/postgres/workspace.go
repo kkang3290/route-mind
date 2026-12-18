@@ -132,10 +132,12 @@ func (m *Managed) projects(ctx context.Context, s cp.Session, after string) ([]c
 		if e = rows.Scan(&v.ID, &v.TenantID, &v.Name); e != nil {
 			return nil, e
 		}
-		v.Permissions = allowed[v.ID]
+		v.Permissions = slices.Clone(allowed[v.ID])
 		if s.Platform || slices.Contains(tenants, v.TenantID) {
 			v.Permissions = append(slices.Clone(cp.ProjectPermissions), "tenant.manage")
 		}
+		slices.Sort(v.Permissions)
+		v.Permissions = slices.Compact(v.Permissions)
 		out = append(out, v)
 	}
 	return out, rows.Err()
@@ -176,6 +178,15 @@ func (m *Managed) Activate(ctx context.Context, token, raw string) error {
 	if len(token) != 64 || len(raw) < 12 || len(raw) > 256 {
 		return llm.Invalid("激活码应为 64 位，密码长度为 12 至 256 字节")
 	}
+	digest := cp.Digest(token)
+	// Verify invitation existence before spending Argon2id CPU and global hash slots.
+	var exists bool
+	if e := m.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM "+m.table("gateway_invitations")+" WHERE digest=$1 AND expires_at>now())", digest).Scan(&exists); e != nil {
+		return managedErr(e)
+	}
+	if !exists {
+		return llm.Invalid("激活码无效或已过期")
+	}
 	salt := make([]byte, 16)
 	if _, e := rand.Read(salt); e != nil {
 		return managedErr(e)
@@ -186,11 +197,11 @@ func (m *Managed) Activate(ctx context.Context, token, raw string) error {
 	}
 	return m.tx(ctx, func(c context.Context, tx pgx.Tx) error {
 		// Serialize the bootstrap transition with issuing a replacement invitation.
-		if _, e := tx.Exec(c, "SELECT id FROM "+m.table("gateway_state")+" WHERE EXISTS (SELECT FROM "+m.table("gateway_invitations")+" i JOIN "+m.table("gateway_users")+" u ON i.user_id=u.id WHERE i.digest=$1 AND u.platform) FOR UPDATE", cp.Digest(token)); e != nil {
+		if _, e := tx.Exec(c, "SELECT id FROM "+m.table("gateway_state")+" WHERE EXISTS (SELECT FROM "+m.table("gateway_invitations")+" i JOIN "+m.table("gateway_users")+" u ON i.user_id=u.id WHERE i.digest=$1 AND u.platform) FOR UPDATE", digest); e != nil {
 			return e
 		}
 		var uid string
-		if e := tx.QueryRow(c, "DELETE FROM "+m.table("gateway_invitations")+" WHERE digest=$1 AND expires_at>now() RETURNING user_id", cp.Digest(token)).Scan(&uid); e != nil {
+		if e := tx.QueryRow(c, "DELETE FROM "+m.table("gateway_invitations")+" WHERE digest=$1 AND expires_at>now() RETURNING user_id", digest).Scan(&uid); e != nil {
 			if errors.Is(e, pgx.ErrNoRows) {
 				return llm.Invalid("激活码无效或已过期")
 			}
@@ -198,6 +209,9 @@ func (m *Managed) Activate(ctx context.Context, token, raw string) error {
 		}
 		var root bool
 		if e := tx.QueryRow(c, "UPDATE "+m.table("gateway_users")+" SET password_hash=$1,revision=revision+1 WHERE id=$2 AND enabled RETURNING platform", hash, uid).Scan(&root); e != nil {
+			if errors.Is(e, pgx.ErrNoRows) {
+				return llm.Failure("permission_denied", "账号已禁用", 403)
+			}
 			return e
 		}
 		if root {
@@ -253,10 +267,10 @@ func (m *Managed) Invite(ctx context.Context, s cp.Session, in cp.Invitation) (c
 		err := tx.QueryRow(c, "INSERT INTO "+m.table("gateway_users")+"(id,login,name,platform) VALUES($1,$2,$3,$4) ON CONFLICT(login) DO NOTHING RETURNING id", out.ID, in.Login, in.Name, in.Platform).Scan(&uid)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if in.Platform {
-				return conflict()
+				return llm.Failure("conflict", "资源已被其他操作修改或存在冲突", 409)
 			}
 			if err = tx.QueryRow(c, "SELECT id FROM "+m.table("gateway_users")+" WHERE login=$1 AND enabled AND password_hash IS NOT NULL AND NOT platform FOR UPDATE", in.Login).Scan(&uid); err != nil {
-				return conflict()
+				return llm.Failure("conflict", "资源已被其他操作修改或存在冲突", 409)
 			}
 			existing = true
 		} else if err != nil {
@@ -379,7 +393,7 @@ func (m *Managed) UserAction(ctx context.Context, s cp.Session, action string, i
 			var privileged bool
 			if err := tx.QueryRow(c, "SELECT platform FROM "+m.table("gateway_users")+" WHERE id=$1", in.ID).Scan(&privileged); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
-					return conflict()
+					return llm.Failure("conflict", "资源已被其他操作修改或存在冲突", 409)
 				}
 				return err
 			}
@@ -402,7 +416,7 @@ func (m *Managed) UserAction(ctx context.Context, s cp.Session, action string, i
 				return e
 			}
 			if tag.RowsAffected() != 1 {
-				return conflict()
+				return llm.Failure("conflict", "资源已被其他操作修改或存在冲突", 409)
 			}
 			if _, e = tx.Exec(c, "UPDATE "+m.table("gateway_sessions")+" SET revoked=true WHERE user_id=$1", in.ID); e != nil {
 				return e
@@ -451,7 +465,7 @@ func (m *Managed) SaveRole(ctx context.Context, s cp.Session, v cp.Role) (cp.Rol
 				return e
 			}
 			if tag.RowsAffected() != 1 {
-				return conflict()
+				return llm.Failure("conflict", "资源已被其他操作修改或存在冲突", 409)
 			}
 			v.Revision++
 		}
@@ -500,7 +514,7 @@ func (m *Managed) SaveGroup(ctx context.Context, s cp.Session, v cp.Group) (cp.G
 				return e
 			}
 			if tag.RowsAffected() != 1 {
-				return conflict()
+				return llm.Failure("conflict", "资源已被其他操作修改或存在冲突", 409)
 			}
 			v.Revision++
 			if _, e = tx.Exec(c, "DELETE FROM "+m.table("gateway_bindings")+" WHERE group_id=$1", v.ID); e != nil {
@@ -590,9 +604,28 @@ func (m *Managed) Directory(ctx context.Context, s cp.Session, path, project, gr
 		if !access.can("member.manage") {
 			return nil, denied()
 		}
-		rows, e := m.db.Query(ctx, `SELECT u.id,u.login,u.name,u.enabled,u.password_hash IS NULL,u.platform,u.revision,
- coalesce((SELECT b.principal_id FROM `+m.table("gateway_members")+` b WHERE b.user_id=u.id AND b.group_id=$5 AND b.active),'') FROM `+m.table("gateway_users")+` u
- WHERE u.id>$1 AND starts_with(u.login,$2) AND (($3 AND $4='' AND $5='') OR EXISTS(SELECT FROM `+m.table("gateway_members")+` b JOIN `+m.table("gateway_groups")+` g ON b.group_id=g.id WHERE b.user_id=u.id AND b.active AND g.project_id=$4 AND ($5='' OR g.id=$5))) ORDER BY u.id LIMIT 101`, cursor, strings.ToLower(search), s.Platform, project, group)
+		prefix := strings.ToLower(search)
+		if s.Platform && project == "" && group == "" {
+			rows, e := m.db.Query(ctx, `SELECT u.id,u.login,u.name,u.enabled,u.password_hash IS NULL,u.platform,u.revision,''
+ FROM `+m.table("gateway_users")+` u
+ WHERE u.id>$1 AND starts_with(u.login,$2) ORDER BY u.id LIMIT 101`, cursor, prefix)
+			return pageOf(rows, e, func(v cp.Member) string { return v.ID })
+		}
+		if group != "" {
+			rows, e := m.db.Query(ctx, `SELECT u.id,u.login,u.name,u.enabled,u.password_hash IS NULL,u.platform,u.revision,b.principal_id
+ FROM `+m.table("gateway_members")+` b
+ JOIN `+m.table("gateway_groups")+` g ON g.id=b.group_id AND g.project_id=$3
+ JOIN `+m.table("gateway_users")+` u ON u.id=b.user_id
+ WHERE b.group_id=$4 AND b.active AND u.id>$1 AND starts_with(u.login,$2)
+ ORDER BY u.id LIMIT 101`, cursor, prefix, project, group)
+			return pageOf(rows, e, func(v cp.Member) string { return v.ID })
+		}
+		rows, e := m.db.Query(ctx, `SELECT DISTINCT ON (u.id) u.id,u.login,u.name,u.enabled,u.password_hash IS NULL,u.platform,u.revision,''
+ FROM `+m.table("gateway_groups")+` g
+ JOIN `+m.table("gateway_members")+` b ON b.group_id=g.id AND b.active
+ JOIN `+m.table("gateway_users")+` u ON u.id=b.user_id
+ WHERE g.project_id=$3 AND u.id>$1 AND starts_with(u.login,$2)
+ ORDER BY u.id LIMIT 101`, cursor, prefix, project)
 		return pageOf(rows, e, func(v cp.Member) string { return v.ID })
 	case "groups", "roles":
 		if !access.can("group.manage") && !access.can("member.manage") && !access.can("role.manage") && !access.can("budget.manage") {

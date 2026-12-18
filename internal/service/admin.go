@@ -86,7 +86,7 @@ func (h *adminHandler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		writeError(w, "openai", llm.Failure("permission_denied", "exact canonical Origin is required", 403))
 		return
 	}
-	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
 		writeError(w, "openai", llm.Failure("permission_denied", "cross-site administration is forbidden", 403))
 		return
 	}
@@ -99,6 +99,19 @@ func (h *adminHandler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	w.requestContext = ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(deadline)
+		_ = rc.SetWriteDeadline(deadline)
+	}
+	interrupted := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() { defer close(interrupted); w.interruptIO() })
+	defer func() {
+		if !stopInterrupt() {
+			<-interrupted
+		}
+	}()
 	r = r.WithContext(ctx)
 	path := strings.TrimPrefix(r.URL.Path, "/admin/api/v1/")
 	if path == "auth/login" || path == "auth/activate" {
@@ -163,6 +176,7 @@ func (h *adminHandler) login(w http.ResponseWriter, r *http.Request) {
 	// separate per-process concurrency limits (admin slots and hash slots).
 	network := cp.Digest("network:" + ip)
 	account := ""
+	accountLimit := 10
 	check := func(scope string, limit int) bool {
 		if err := h.options.Limiter.LoginFailures(r.Context(), scope, limit, false); err != nil {
 			writeError(w, "openai", err)
@@ -177,7 +191,7 @@ func (h *adminHandler) login(w http.ResponseWriter, r *http.Request) {
 			cause = e
 		}
 		if account != "" {
-			if e := h.options.Limiter.LoginFailures(c, account, 10, true); e != nil {
+			if e := h.options.Limiter.LoginFailures(c, account, accountLimit, true); e != nil {
 				cause = e
 			}
 		}
@@ -187,6 +201,11 @@ func (h *adminHandler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, "/auth/activate") {
+		account = cp.Digest("activate:" + ip)
+		accountLimit = 20
+		if !check(account, accountLimit) {
+			return
+		}
 		var in struct {
 			Token    string `json:"token"`
 			Password string `json:"password"`
@@ -238,6 +257,10 @@ func (h *adminHandler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	token, s, e := h.options.Store.LoginSession(r.Context(), h.epoch, time.Duration(h.options.Config.SessionSeconds)*time.Second, time.Duration(h.options.Config.IdleSeconds)*time.Second, uid, hash)
 	if e != nil {
+		if in.Login == "" && llm.AsError(e).Status == 401 {
+			reject(llm.Failure("unauthorized", "invalid admin credential", 401))
+			return
+		}
 		writeError(w, "openai", e)
 		return
 	}
@@ -377,21 +400,30 @@ func (h *adminHandler) resource(w http.ResponseWriter, r *http.Request, path, ac
 	}
 	if kind == "keys" {
 		if len(parts) == 3 {
-			var in struct {
-				Revision  int64 `json:"revision"`
-				RevokeOld bool  `json:"revoke_old,omitempty"`
-			}
-			if !method(w, r, "POST") || !adminDecode(w, r, &in, 4096) {
+			if !method(w, r, "POST") {
 				return
 			}
 			switch parts[2] {
 			case "revocation":
+				var in struct {
+					Revision int64 `json:"revision"`
+				}
+				if !adminDecode(w, r, &in, 4096) {
+					return
+				}
 				e = m.RevokeKey(r.Context(), id, in.Revision, actor)
 				if e == nil {
 					w.WriteHeader(204)
 					return
 				}
 			case "rotation":
+				var in struct {
+					Revision  int64 `json:"revision"`
+					RevokeOld bool  `json:"revoke_old,omitempty"`
+				}
+				if !adminDecode(w, r, &in, 4096) {
+					return
+				}
 				v, err := m.RotateKey(r.Context(), id, in.Revision, in.RevokeOld, actor)
 				if err == nil {
 					w.Header().Set("Location", "/admin/api/v1/keys/"+v.Key.ID)

@@ -144,7 +144,7 @@ func (m *Managed) ValidateDocument(d cp.Document) error {
 		}
 	}
 	decision, ok := c.Get(d.Agent.DecisionModel)
-	if !ok || decision.MaxOutputTokens < agent.NormalizeLimits(d.Agent.Limits).DecisionTokens {
+	if !ok || decision.Kind != "chat" || decision.MaxOutputTokens < agent.NormalizeLimits(d.Agent.Limits).DecisionTokens {
 		return llm.Invalid("a capable concrete decision model is required")
 	}
 	if len(d.Agent.Models) == 0 || len(d.Agent.Providers) == 0 {
@@ -208,6 +208,9 @@ func (m *Managed) Bootstrap(parent context.Context, s cp.BootstrapSpec) error {
 		doc, _ := json.Marshal(s.Document)
 		var revision int64
 		if e = tx.QueryRow(ctx, "INSERT INTO "+m.table("gateway_revisions")+" (state,document,published_at) VALUES('published',$1,now()) RETURNING id", doc).Scan(&revision); e != nil {
+			return e
+		}
+		if e = m.recordBindings(ctx, tx, s.Document); e != nil {
 			return e
 		}
 		if _, e = tx.Exec(ctx, "INSERT INTO "+m.table("gateway_state")+" (id,desired_revision,bootstrap_digest,resource_epoch) VALUES(1,$1,$2,$3)", revision, s.Digest, s.ResourceEpoch); e != nil {

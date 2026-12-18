@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -172,7 +171,7 @@ func (g *Gateway) invoke(ctx context.Context, r Request, sink Sink) (Response, e
 		r.Tools = nil
 	}
 	md := Metadata(ctx)
-	if md.Restricted && !slices.Contains(md.AllowedModels, r.Model) && !(r.Purpose == "decision" && md.DecisionModel == r.Model) {
+	if !md.AllowsModel(r.Model) && !(r.Purpose == "decision" && md.DecisionModel == r.Model) {
 		return Response{}, &Error{Control: true, Code: "permission_denied", Message: "model is not permitted", Status: 403}
 	}
 	candidates := []Deployment{}
@@ -183,7 +182,7 @@ func (g *Gateway) invoke(ctx context.Context, r Request, sink Sink) (Response, e
 		aliases = aliases[:1]
 	}
 	for _, target := range aliases {
-		if target.ID != m.ID && md.Restricted && !slices.Contains(md.AllowedModels, target.ID) {
+		if target.ID != m.ID && !md.AllowsModel(target.ID) {
 			continue
 		}
 		probe := r
@@ -193,7 +192,7 @@ func (g *Gateway) invoke(ctx context.Context, r Request, sink Sink) (Response, e
 		}
 		eligible := []Deployment{}
 		for _, d := range target.Deployments {
-			if md.Restricted && !slices.Contains(md.AllowedProviders, d.Provider) || !d.supports(r, sink != nil, inputBytes) {
+			if !md.AllowsProvider(d.Provider) || !d.supports(r, sink != nil, inputBytes) {
 				continue
 			}
 			eligible = append(eligible, d)
@@ -289,6 +288,8 @@ func deploymentCircuit(d Deployment) string { return d.ID + "\x00" + d.Provider 
 func (g *Gateway) execute(ctx context.Context, op operation) (callValue, error) {
 	var out callValue
 	var last error
+	skippedDeployments := map[string]bool{}
+	skippedResources := map[string]bool{}
 	for n := 0; n <= g.options.Retries; n++ {
 		if e := ContextError(ctx); e != nil {
 			return out, e
@@ -297,6 +298,9 @@ func (g *Gateway) execute(ctx context.Context, op operation) (callValue, error) 
 		found := false
 		for scanned := 0; scanned < len(op.deployments); scanned++ {
 			candidate := op.deployments[(n+scanned)%len(op.deployments)]
+			if skippedDeployments[deploymentCircuit(candidate)] || skippedResources[candidate.Resource] {
+				continue
+			}
 			if g.options.Controller == nil && g.open(deploymentCircuit(candidate)) {
 				continue
 			}
@@ -305,6 +309,9 @@ func (g *Gateway) execute(ctx context.Context, op operation) (callValue, error) 
 			break
 		}
 		if !found {
+			if last != nil {
+				return out, last
+			}
 			e := &Error{Control: true, Code: "circuit_open", Message: "all eligible upstream circuits are open", Status: 503}
 			g.observeRejection(op.model, "__none__", op.purpose, e)
 			return out, e
@@ -315,13 +322,46 @@ func (g *Gateway) execute(ctx context.Context, op operation) (callValue, error) 
 		}
 		g.Metrics.Errors.Add(1)
 		var ue *Error
-		if op.state.emitted || n == g.options.Retries || !errors.As(last, &ue) || !ue.Retryable || ue.Control || ctx.Err() != nil {
+		if !errors.As(last, &ue) || op.state.emitted || ctx.Err() != nil {
 			return out, last
 		}
+		// Allow immediate failover to another eligible deployment/resource when a
+		// deployment-scoped circuit is open or a single provider resource is saturated.
+		if ue.Control && (ue.Code == "circuit_open" || (ue.Code == "overloaded" && ue.Message == "provider concurrency limit reached")) && len(op.deployments) > 1 {
+			if ue.Code == "circuit_open" {
+				skippedDeployments[deploymentCircuit(d)] = true
+			} else {
+				skippedResources[d.Resource] = true
+			}
+			hasRemaining := false
+			for _, candidate := range op.deployments {
+				if skippedDeployments[deploymentCircuit(candidate)] || skippedResources[candidate.Resource] {
+					continue
+				}
+				if g.options.Controller == nil && g.open(deploymentCircuit(candidate)) {
+					continue
+				}
+				hasRemaining = true
+				break
+			}
+			if hasRemaining {
+				n-- // deployment admission denial did not consume an upstream dispatch retry
+				continue
+			}
+			return out, last
+		}
+		if n == g.options.Retries || !ue.Retryable || ue.Control {
+			return out, last
+		}
+		nextDeployment := op.deployments[(n+1)%len(op.deployments)]
+		sameResource := nextDeployment.Resource == d.Resource
 		delay := g.options.BaseBackoff * time.Duration(1<<n)
 		delay += time.Duration(time.Now().UnixNano() % int64(delay/2+1))
-		if ue.RetryAfter != "" {
+		if ue.RetryAfter != "" && sameResource {
 			if seconds, e := strconv.Atoi(ue.RetryAfter); e == nil && seconds >= 0 {
+				if seconds > 30 {
+					return out, last
+				}
 				delay = time.Duration(seconds) * time.Second
 			} else if date, e := http.ParseTime(ue.RetryAfter); e == nil {
 				delay = time.Until(date)

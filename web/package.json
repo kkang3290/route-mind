@@ -19,7 +19,6 @@
   },
   "dependencies": {
     "@tanstack/react-query": "5.108.4",
-    "antd": "6.7.3",
     "echarts": "6.1.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",

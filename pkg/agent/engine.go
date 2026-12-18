@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/kkang3290/route-mind/pkg/llm"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 type Engine struct {
@@ -61,8 +63,14 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 		metadata.DecisionModel = d.ModelID()
 	}
 	parent = llm.WithCallMetadata(parent, metadata)
-	if len(r.AllowedModels) > 0 && len(r.AllowedProviders) > 0 {
-		parent = llm.RestrictCall(parent, r.AllowedModels, r.AllowedProviders)
+	if len(r.AllowedModels) > 0 {
+		parent = llm.RestrictModels(parent, r.AllowedModels)
+	}
+	if len(r.AllowedProviders) > 0 {
+		parent = llm.RestrictProviders(parent, r.AllowedProviders)
+	}
+	if resultErr = e.ValidateRun(r); resultErr != nil {
+		return resultErr
 	}
 	ctx, cancel := context.WithDeadline(parent, r.DeadlineAt)
 	defer cancel()
@@ -92,6 +100,13 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 			ue := llm.AsError(resultErr)
 			r.Error = &PublicError{Code: ue.Code, Message: ue.Message}
 			r.Output = nil
+			for i := range r.Steps {
+				if r.Steps[i].Status == "running" {
+					r.Steps[i].Status = "failed"
+					now := time.Now().UTC()
+					r.Steps[i].EndedAt = &now
+				}
+			}
 			for i := range r.ToolCalls {
 				if r.ToolCalls[i].Status == "running" {
 					r.ToolCalls[i].Status = "outcome_unknown"
@@ -103,12 +118,11 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 				if err := checkpoint(cleanup, r); err != nil {
 					resultErr = err
 				}
+			} else {
+				r.Revision++
 			}
 		}
 	}()
-	if resultErr = e.ValidateRun(r); resultErr != nil {
-		return resultErr
-	}
 	var observationMu sync.Mutex
 	observer := llm.ObserverFuncs{
 		BeforeFunc: func(c context.Context, request llm.Request) error {
@@ -122,7 +136,8 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 				return llm.Failure("budget_exhausted", "model call budget exhausted", 429)
 			}
 			m, ok := e.catalog.Get(request.Model)
-			if !ok || (len(r.AllowedProviders) > 0 && !m.Permits(r.AllowedProviders)) {
+			modelAllowed := len(r.AllowedModels) == 0 || slices.Contains(r.AllowedModels, request.Model) || (request.Purpose == "decision" && metadata.DecisionModel == request.Model)
+			if !ok || !modelAllowed || (len(r.AllowedProviders) > 0 && !m.Permits(r.AllowedProviders)) {
 				observationMu.Unlock()
 				return llm.Invalid("model outside run policy")
 			}
@@ -192,10 +207,18 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 		}
 		model, _ := e.catalog.Get(decision.Model)
 		request, err := buildRequest(r, model, decision)
-		if err != nil {
-			return err
+		if err == nil {
+			_, err = e.catalog.Resolve(request, sink != nil && decision.Action == "respond")
 		}
-		if _, err = e.catalog.Resolve(request, sink != nil && decision.Action == "respond"); err != nil {
+		if err != nil && decision.Instruction != "" {
+			// A verbose decider instruction may push a bounded request over context/message limits;
+			// retry deterministically with an empty instruction before failing the run.
+			decision.Instruction = ""
+			if request, err = buildRequest(r, model, decision); err == nil {
+				_, err = e.catalog.Resolve(request, sink != nil && decision.Action == "respond")
+			}
+		}
+		if err != nil {
 			return err
 		}
 		r.Counters.Steps++
@@ -241,7 +264,7 @@ func (e *Engine) Advance(parent context.Context, r *Run, sink llm.Sink, checkpoi
 			if r.Status == "awaiting_tool_results" {
 				return nil
 			}
-		} else {
+		} else if len(response.Content) > 0 {
 			r.History = append(r.History, llm.Message{Role: "assistant", Content: response.Content})
 			if err = save(ctx); err != nil {
 				return err
@@ -263,7 +286,11 @@ func (e *Engine) handleTools(ctx context.Context, r *Run, response llm.Response,
 		if !ok {
 			return llm.ProtocolError("unknown tool")
 		}
-		if err := validateArgs(spec, b.Arguments); err != nil {
+		var cached *jsonschema.Schema
+		if spec.Executor == "server" {
+			cached = e.tools.schema(b.Name)
+		}
+		if err := validateArgs(spec, cached, b.Arguments); err != nil {
 			return llm.ProtocolError("tool arguments failed schema validation")
 		}
 		id := remapID()
@@ -309,7 +336,9 @@ func (e *Engine) handleTools(ctx context.Context, r *Run, response llm.Response,
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errToolPanic) {
 				call.Status = "outcome_unknown"
-				_ = save(ctx)
+				if ce := llm.ContextError(ctx); ce != nil {
+					return ce
+				}
 				return llm.Failure("tool_outcome_unknown", "tool outcome is unknown; not replayed", 502)
 			}
 			value = "tool execution failed"

@@ -13,7 +13,9 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,6 +186,18 @@ func route(r *http.Request) string {
 	if strings.HasPrefix(r.URL.Path, "/v1/agent/runs/") {
 		return "/v1/agent/runs/{id}"
 	}
+	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/") {
+		tail := strings.TrimPrefix(r.URL.Path, "/admin/api/v1/")
+		seg, _, _ := strings.Cut(tail, "/")
+		switch seg {
+		case "auth", "state", "provider-connections", "quota-resources", "models", "deployments", "prices", "instances", "tenants", "projects", "principals", "keys", "policies", "config-revisions", "requests", "attempts", "usage", "audit-events", "me", "groups", "roles", "users", "analytics", "reports":
+			return "/admin/api/v1/" + seg
+		}
+		return "/admin/api/v1/other"
+	}
+	if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+		return "/admin/"
+	}
 	switch r.URL.Path {
 	case "/healthz", "/readyz", "/metrics", "/v1/models", "/v1/embeddings", "/v1/messages", "/v1/chat/completions", "/v1/agent/runs":
 		return r.URL.Path
@@ -209,12 +223,15 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 	}
 	defer func() {
-		if recover() != nil {
+		if rec := recover(); rec != nil {
 			w.interrupted = true
+			if h.options.Logger != nil {
+				h.options.Logger.Error("http_panic", "request_id", w.Header().Get("X-Request-ID"), "route", route(r), "panic_type", fmt.Sprintf("%T", rec))
+			}
 			if w.status == 0 {
 				writeError(w, format(r), llm.Failure("internal_error", "internal error", 500))
 			} else if strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
-				_ = frame(w, "error", protocol.ErrorPayload(format(r), llm.Failure("internal_error", "stream interrupted", 500)), h.options.Server.WriteSeconds)
+				_ = writeTerminalSSEError(w, format(r), format(r) != "openai", llm.Failure("internal_error", "stream interrupted", 500))
 			}
 		}
 		span.SetAttributes(attribute.Int("http.response.status_code", w.status), attribute.String("request.id", w.Header().Get("X-Request-ID")))
@@ -262,12 +279,44 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 			writeError(w, "openai", llm.Failure("not_enabled", "console is not enabled", 404))
 			return
 		}
+		if ah, ok := h.admin.(*adminHandler); ok {
+			if !strings.EqualFold(r.Host, ah.host) {
+				writeError(w, "openai", llm.Failure("permission_denied", "admin host does not match canonical origin", 403))
+				return
+			}
+			if ah.secure {
+				w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+			}
+			select {
+			case ah.slots <- struct{}{}:
+				defer func() { <-ah.slots }()
+			default:
+				writeError(w, "openai", llm.Failure("overloaded", "admin capacity reached", 503))
+				return
+			}
+		}
 		if r.URL.Path == "/admin" {
 			http.Redirect(w, r, "/admin/", http.StatusTemporaryRedirect)
 			return
 		}
 		h.options.Console.ServeHTTP(w, r)
 		return
+	}
+	if r.URL.Path == "/metrics" && !h.options.PrivateMetrics {
+		if token := os.Getenv("METRICS_TOKEN"); token != "" {
+			if !method(w, r, "GET") {
+				return
+			}
+			want := sha256.Sum256([]byte("Bearer " + token))
+			actual := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+			if subtle.ConstantTimeCompare(actual[:], want[:]) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeError(w, "openai", llm.Failure("unauthorized", "valid metrics bearer token required", 401))
+				return
+			}
+			h.metrics(w, r)
+			return
+		}
 	}
 	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 		if !method(w, r, "GET") {
@@ -303,7 +352,9 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 		p, e = h.authenticate(r)
 	}
 	if e != nil {
-		w.Header().Set("WWW-Authenticate", "Bearer")
+		if llm.AsError(e).Status == 401 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+		}
 		writeError(w, format(r), e)
 		return
 	}
@@ -327,17 +378,20 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 	if h.options.Managed != nil {
 		w.Header().Set("X-Request-ID", llm.Metadata(ctx).RequestID)
-		defer func() {
-			rec := ctx.Value(recordKey{}).(*requestRecord)
-			if rec.started && !rec.ended {
-				cause := rec.failure
-				if cause == nil {
-					cause = llm.Failure("request_interrupted", "request did not complete", 500)
-				}
-				_ = h.endInference(r, cause)
-			}
-		}()
+	} else {
+		ctx = context.WithValue(ctx, recordKey{}, &requestRecord{})
 	}
+	r = r.WithContext(ctx)
+	defer func() {
+		rec, _ := ctx.Value(recordKey{}).(*requestRecord)
+		if rec != nil && rec.started && !rec.ended {
+			cause := rec.failure
+			if cause == nil {
+				cause = llm.Failure("request_interrupted", "request did not complete", 500)
+			}
+			_ = h.endInference(r, cause)
+		}
+	}()
 	w.requestContext = ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = http.NewResponseController(w).SetReadDeadline(deadline)
@@ -353,19 +407,9 @@ func (h *Handler) ServeHTTP(raw http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r.WithContext(ctx))
 }
 func (h *Handler) authenticate(r *http.Request) (config.Principal, error) {
-	auth := r.Header.Get("Authorization")
-	key := ""
-	if auth != "" {
-		parts := strings.Fields(auth)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			key = parts[1]
-		}
-	}
-	if r.Header.Get("x-api-key") != "" {
-		if r.URL.Path != "/v1/messages" || auth != "" {
-			return config.Principal{}, llm.Failure("unauthorized", "invalid API credential", 401)
-		}
-		key = r.Header.Get("x-api-key")
+	key, e := bearerKey(r)
+	if e != nil {
+		return config.Principal{}, e
 	}
 	if key != "" && len(key) <= 8192 {
 		digest := sha256.Sum256([]byte(key))
@@ -376,8 +420,8 @@ func (h *Handler) authenticate(r *http.Request) (config.Principal, error) {
 			}
 		}
 	}
-	if key == "" && auth == "" && r.Header.Get("x-api-key") == "" && h.options.Server.AllowInsecureLocal {
-		return config.Principal{ID: "local-development", AllowAgent: true, Models: h.app.Policy.Models, Providers: h.app.Policy.Providers}, nil
+	if key == "" && len(r.Header.Values("Authorization")) == 0 && len(r.Header.Values("x-api-key")) == 0 && h.options.Server.AllowInsecureLocal {
+		return config.Principal{ID: "local-development", AllowAgent: !h.app.GatewayOnly, Models: h.app.Policy.Models, Providers: h.app.Policy.Providers}, nil
 	}
 	return config.Principal{}, llm.Failure("unauthorized", "missing or invalid API credential", 401)
 }
@@ -440,6 +484,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) error {
 		status = 500
 		b = []byte(`{"error":{"code":"internal_error","message":"response encoding failed"}}`)
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Second))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	n, err := w.Write(b)
@@ -448,10 +493,26 @@ func writeJSON(w http.ResponseWriter, status int, v any) error {
 	}
 	return err
 }
+func sanitizeRetryAfter(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 64 {
+		return ""
+	}
+	if n, e := strconv.Atoi(v); e == nil && n >= 0 {
+		if n > 3600 {
+			n = 3600
+		}
+		return strconv.Itoa(n)
+	}
+	if _, e := http.ParseTime(v); e == nil {
+		return v
+	}
+	return ""
+}
 func writeError(w http.ResponseWriter, f string, e error) {
 	ue := llm.AsError(e)
-	if ue.RetryAfter != "" {
-		w.Header().Set("Retry-After", ue.RetryAfter)
+	if retry := sanitizeRetryAfter(ue.RetryAfter); retry != "" {
+		w.Header().Set("Retry-After", retry)
 	}
 	writeJSON(w, ue.Status, protocol.ErrorPayload(f, e))
 }
@@ -498,11 +559,15 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 		if e == nil {
 			e = llm.ContextError(r.Context())
 		}
+		var encoded []byte
+		if e == nil && !o.Stream {
+			encoded, e = protocol.EncodeResponse(f, out)
+		}
 		e = h.endInference(r, e)
 		if e != nil {
 			if lazy.started {
 				h.streamFailed(w, r, e)
-				_ = encoder.Error(e)
+				_ = writeTerminalSSEError(w, f, f != "openai", e)
 			} else {
 				writeError(w, f, e)
 			}
@@ -511,18 +576,14 @@ func (h *Handler) compat(f string) http.HandlerFunc {
 		if o.Stream {
 			if e = encoder.Finish(out); e != nil {
 				h.streamFailed(w, r, e)
-				_ = encoder.Error(e)
+				_ = writeTerminalSSEError(w, f, f != "openai", e)
 			}
 			return
 		}
-		b, e = protocol.EncodeResponse(f, out)
-		if e != nil {
-			writeError(w, f, e)
-			return
-		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Duration(h.options.Server.WriteSeconds) * time.Second))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
-		if _, err := w.Write(b); err != nil {
+		if _, err := w.Write(encoded); err != nil {
 			h.streamFailed(w, r, err)
 		}
 	}
@@ -589,7 +650,7 @@ func (h *Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	for i, label := range outcomeLabels {
 		fmt.Fprintf(w, "route_mind_inference_requests_total{outcome=%q} %d\n", label, h.outcomes[i].Load())
 	}
-	fmt.Fprintf(w, "route_mind_active_requests %d\nroute_mind_active_streams %d\nroute_mind_http_5xx_total %d\nroute_mind_http_429_total %d\n", len(h.slots), h.streams.Load(), h.serverErrors.Load(), h.denials.Load())
+	fmt.Fprintf(w, "# TYPE route_mind_active_requests gauge\nroute_mind_active_requests %d\n# TYPE route_mind_active_streams gauge\nroute_mind_active_streams %d\n# TYPE route_mind_http_5xx_total counter\nroute_mind_http_5xx_total %d\n# TYPE route_mind_http_429_total counter\nroute_mind_http_429_total %d\n", len(h.slots), h.streams.Load(), h.serverErrors.Load(), h.denials.Load())
 	m := &h.app.Gateway.Metrics
 	h.app.Gateway.WritePrometheus(w)
 	if h.options.CoordinationMetrics != nil {
@@ -628,12 +689,24 @@ func (s *streamWriter) Write(b []byte) (int, error) {
 	}
 	return n, e
 }
-func frame(w http.ResponseWriter, event string, v any, seconds int) error {
-	data, e := json.Marshal(v)
+func writeTerminalSSEError(w http.ResponseWriter, f string, withEventLine bool, err error) error {
+	data, e := json.Marshal(protocol.ErrorPayload(f, err))
 	if e != nil {
 		return e
 	}
-	s := &streamWriter{w: w, seconds: seconds}
-	_, e = fmt.Fprintf(s, "event: %s\ndata: %s\n\n", event, data)
+	raw := w
+	if rw, ok := w.(*responseWriter); ok {
+		raw = rw.ResponseWriter
+	}
+	rc := http.NewResponseController(raw)
+	_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if withEventLine {
+		_, e = fmt.Fprintf(raw, "event: error\ndata: %s\n\n", data)
+	} else {
+		_, e = fmt.Fprintf(raw, "data: %s\n\n", data)
+	}
+	if e == nil {
+		e = rc.Flush()
+	}
 	return e
 }

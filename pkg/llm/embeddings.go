@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"math"
-	"slices"
 	"unicode/utf8"
 )
 
@@ -89,21 +88,25 @@ func (g *Gateway) Embed(ctx context.Context, r EmbeddingRequest) (EmbeddingRespo
 		return EmbeddingResponse{}, Invalid("model kind or embedding context limit does not match")
 	}
 	md := Metadata(ctx)
-	if md.Restricted && !slices.Contains(md.AllowedModels, m.ID) {
+	if !md.AllowsModel(m.ID) {
 		return EmbeddingResponse{}, &Error{Control: true, Code: "permission_denied", Message: "model is not permitted", Status: 403}
 	}
 	candidates := []Deployment{}
 	ordinal := invocationNumber(ctx)
 	for _, target := range g.Catalog.fallbackModels(m.ID) {
-		if md.Restricted && !slices.Contains(md.AllowedModels, target.ID) || r.InputBytes() > target.MaxInputBytes {
+		if !md.AllowsModel(target.ID) || r.InputBytes() > target.MaxInputBytes {
 			continue
 		}
 		eligible := []Deployment{}
 		for _, d := range target.Deployments {
-			if d.Disabled || md.Restricted && !slices.Contains(md.AllowedProviders, d.Provider) || r.InputBytes() > d.MaxInputBytes || r.Dimensions != 0 && !d.Dimensions {
+			if d.Disabled || !md.AllowsProvider(d.Provider) || r.InputBytes() > d.MaxInputBytes || r.Dimensions != 0 && !d.Dimensions {
 				continue
 			}
-			if _, ok := g.providers[d.Provider].(EmbeddingProvider); !ok {
+			ep, ok := g.providers[d.Provider].(EmbeddingProvider)
+			if !ok {
+				continue
+			}
+			if capability, ok := ep.(interface{ SupportsEmbeddings() bool }); ok && !capability.SupportsEmbeddings() {
 				continue
 			}
 			eligible = append(eligible, d)

@@ -55,6 +55,7 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 	if e != nil {
 		return out, e
 	}
+	defer release()
 	callCtx := ctx
 	var permit Permit
 	if g.options.Controller != nil {
@@ -64,7 +65,6 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 			permit, e = g.options.Controller.Acquire(ctx, d.Provider)
 		}
 		if e != nil {
-			release()
 			return out, e
 		}
 		callCtx = permit.Context()
@@ -93,14 +93,19 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 	op.state.start = started
 	op.state.first = 0
 	observer, _ := ctx.Value(observerKey{}).(AttemptObserver)
-	beforeOK, inflight := false, false
+	beforeOK, inflight, dispatchRecorded := false, false, false
 	var handle AttemptHandle
 	var providerErr error
+	var clock *ProviderClock
+	clockStarted := false
 	defer func() {
 		if recover() != nil {
 			err = &Error{Control: true, Code: "provider_panic", Message: "upstream adapter panicked; operation not replayed", Status: 502}
 			providerErr = err
 			out.usage = Usage{}
+		}
+		if clockStarted {
+			clock.finish(err)
 		}
 		if inflight {
 			g.Metrics.Inflight.Add(-1)
@@ -147,6 +152,14 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 				}
 				if providerErr != nil {
 					result.ProviderError = AsError(providerErr).Code
+				}
+				ce = handle.Finalize(cleanup, result)
+			} else if dispatchRecorded {
+				// Dispatch-intent was committed before provider invocation was aborted;
+				// settle with known zero usage instead of calling Abort on a dispatched row.
+				result := AttemptResult{Usage: Usage{Known: true}, Dispatched: true, Duration: time.Since(started)}
+				if err != nil {
+					result.ErrorCode = AsError(err).Code
 				}
 				ce = handle.Finalize(cleanup, result)
 			} else {
@@ -212,6 +225,7 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 		if e = handle.Dispatch(callCtx); e != nil {
 			return out, terminalAccounting(e)
 		}
+		dispatchRecorded = true
 	}
 	if ce := check(); ce != nil {
 		return out, ce
@@ -230,9 +244,9 @@ func (g *Gateway) attempt(ctx context.Context, op operation, d Deployment) (out 
 	default:
 		g.Metrics.DirectCalls.Add(1)
 	}
-	if clock, _ := ctx.Value(providerClockKey{}).(*ProviderClock); clock != nil {
+	if clock, _ = ctx.Value(providerClockKey{}).(*ProviderClock); clock != nil {
 		clock.start()
-		defer func() { clock.finish(err) }()
+		clockStarted = true
 	}
 	out, err = op.invoke(callCtx, d)
 	providerErr = err

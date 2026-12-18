@@ -7,6 +7,8 @@ import (
 	"io"
 )
 
+func (c *Client) SupportsEmbeddings() bool { return c.format == "openai" }
+
 func (c *Client) Embed(ctx context.Context, r llm.EmbeddingRequest) (llm.EmbeddingResponse, error) {
 	if c.format != "openai" {
 		return llm.EmbeddingResponse{}, llm.Invalid("this provider profile does not support embeddings")

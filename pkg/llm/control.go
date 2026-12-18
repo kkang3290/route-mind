@@ -21,7 +21,12 @@ func classifyOutcome(err error, neutral bool) AttemptOutcome {
 	}
 	ue := AsError(err)
 	out.RetryAfter = ue.RetryAfter
-	if ue.Status >= 500 && !ue.Control && ue.Code != "upstream_authentication_error" && ue.Code != "deadline_exceeded" {
+	if ue.Status >= 500 && !ue.Control &&
+		ue.Code != "upstream_authentication_error" &&
+		ue.Code != "deadline_exceeded" &&
+		ue.Code != "model_refusal" &&
+		ue.Code != "invalid_structured_output" &&
+		ue.Code != "structured_output_incomplete" {
 		out.Kind = OutcomeFailure
 	}
 	return out

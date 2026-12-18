@@ -9,10 +9,12 @@ SELECT (:'until'::bigint > :'since'::bigint AND :'until'::bigint - :'since'::big
 WITH requests AS MATERIALIZED (
 SELECT id,fact_revision FROM :"schema".gateway_requests
 WHERE status <> 'running' AND started_at >= to_timestamp(:'since'::bigint) AND started_at < to_timestamp(:'until'::bigint)
+ORDER BY id
 FOR SHARE
 ), attempts AS MATERIALIZED (
 SELECT id,version FROM :"schema".gateway_attempts
 WHERE state IN ('settled','unknown') AND started_at >= to_timestamp(:'since'::bigint) AND started_at < to_timestamp(:'until'::bigint)
+ORDER BY id
 FOR SHARE
 )
 INSERT INTO :"schema".gateway_outbox(entity,entity_id,revision)
@@ -23,6 +25,5 @@ ON CONFLICT DO NOTHING;
 COMMIT;
 \else
 ROLLBACK;
-\echo 'Provide a positive window of at most 3600 seconds.'
-\quit
+DO $$ BEGIN RAISE EXCEPTION 'Provide a positive window of at most 3600 seconds.'; END $$;
 \endif

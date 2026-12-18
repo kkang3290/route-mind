@@ -9,30 +9,55 @@ spec:
   schedule: {{ .Values.partitions.schedule | quote }}
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
   successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 86400
       backoffLimit: 2
       template:
         spec:
           automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+{{ toYaml . | indent 12 }}
+          {{- end }}
           restartPolicy: Never
           containers:
             - name: partition-manager
               image: {{ .Values.partitions.image | quote }}
+              imagePullPolicy: {{ .Values.imagePullPolicy }}
               command: [psql]
               args: ["-X","-v","ON_ERROR_STOP=1","-c","SELECT {{ .Values.config.database.schema }}.gateway_extend_partitions(3)"]
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 256Mi}
               envFrom:
                 - secretRef: {name: {{ .Values.partitions.existingSecret }}}
               env:
                 - name: PGOPTIONS
                   value: "-c lock_timeout=3000 -c statement_timeout=120000"
+                {{- if .Values.caConfigMap }}
+                - name: PGSSLROOTCERT
+                  value: /etc/ssl/certs/route-mind-ca/ca.crt
+                {{- end }}
               securityContext:
                 runAsNonRoot: true
                 runAsUser: 70
+                runAsGroup: 70
                 readOnlyRootFilesystem: true
                 allowPrivilegeEscalation: false
                 capabilities: {drop: ["ALL"]}
                 seccompProfile: {type: RuntimeDefault}
+              {{- if .Values.caConfigMap }}
+              volumeMounts:
+                - {name: ca-bundle, mountPath: /etc/ssl/certs/route-mind-ca, readOnly: true}
+              {{- end }}
+          {{- if .Values.caConfigMap }}
+          volumes:
+            - name: ca-bundle
+              configMap: {name: {{ .Values.caConfigMap }}}
+          {{- end }}
 {{- end }}

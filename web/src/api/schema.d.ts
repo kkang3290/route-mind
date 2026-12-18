@@ -13,15 +13,15 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    project_id?: string;
+                query: {
+                    project_id: string;
                     group_id?: string;
                     user_id?: string;
                     model?: string;
                     provider?: string;
                     deployment?: string;
-                    days?: string;
-                    dimension?: string;
+                    days: string;
+                    dimension: string;
                 };
                 header?: never;
                 path?: never;
@@ -134,16 +134,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -199,12 +190,6 @@ export interface paths {
                 query?: {
                     cursor?: string;
                     limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path: {
@@ -326,9 +311,6 @@ export interface paths {
                     cursor?: string;
                     limit?: string;
                     project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
                     from?: string;
                     to?: string;
                 };
@@ -541,16 +523,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -605,11 +578,6 @@ export interface paths {
                     cursor?: string;
                     limit?: string;
                     project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -706,16 +674,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -999,16 +958,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -1022,7 +972,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            data: Record<string, never>[];
+                            data: components["schemas"]["DeploymentView"][];
                         };
                     };
                 };
@@ -1118,15 +1068,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
+                query: {
+                    project_id: string;
                     cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -1220,16 +1164,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -1341,11 +1276,6 @@ export interface paths {
                     cursor?: string;
                     limit?: string;
                     project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -1439,16 +1369,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -1620,15 +1541,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
+                query: {
+                    project_id: string;
                     cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -1681,15 +1596,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
+                query: {
+                    project_id: string;
                     cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -1785,13 +1694,6 @@ export interface paths {
             parameters: {
                 query?: {
                     cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -1844,8 +1746,8 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    group_id?: string;
+                query: {
+                    group_id: string;
                 };
                 header?: never;
                 path?: never;
@@ -1950,15 +1852,15 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    project_id?: string;
+                query: {
+                    project_id: string;
                     group_id?: string;
                     user_id?: string;
                     model?: string;
                     provider?: string;
                     deployment?: string;
-                    days?: string;
-                    dimension?: string;
+                    days: string;
+                    dimension: string;
                 };
                 header?: never;
                 path?: never;
@@ -2010,16 +1912,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2129,16 +2022,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     scope: string;
@@ -2239,16 +2123,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2262,7 +2137,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            data: Record<string, never>[];
+                            data: components["schemas"]["PriceView"][];
                         };
                     };
                 };
@@ -2362,11 +2237,6 @@ export interface paths {
                     cursor?: string;
                     limit?: string;
                     project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -2460,16 +2330,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -2569,11 +2430,6 @@ export interface paths {
                     cursor?: string;
                     limit?: string;
                     project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -2667,16 +2523,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -2772,16 +2619,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2832,16 +2670,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2892,8 +2721,8 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    id?: string;
+                query: {
+                    id: string;
                 };
                 header?: never;
                 path?: never;
@@ -3047,16 +2876,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -3172,15 +2992,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
+                query: {
+                    project_id: string;
                     cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -3274,16 +3088,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -3398,11 +3203,6 @@ export interface paths {
                     cursor?: string;
                     limit?: string;
                     project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
                 };
                 header?: never;
                 path?: never;
@@ -3496,16 +3296,7 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: {
-                    cursor?: string;
-                    limit?: string;
-                    project_id?: string;
-                    model?: string;
-                    state?: string;
-                    request_id?: string;
-                    from?: string;
-                    to?: string;
-                };
+                query?: never;
                 header?: never;
                 path: {
                     id: string;
@@ -3602,12 +3393,8 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
-                    cursor?: string;
-                    limit?: string;
                     project_id?: string;
                     model?: string;
-                    state?: string;
-                    request_id?: string;
                     from?: string;
                     to?: string;
                 };
@@ -4052,6 +3839,30 @@ export interface components {
             /** Format: int64 */
             version: number;
         };
+        DeploymentView: {
+            dimensions: boolean;
+            disabled: boolean;
+            forced_tools: boolean;
+            id: string;
+            json_mode: boolean;
+            json_schema: boolean;
+            /** Format: int64 */
+            max_input_bytes?: number;
+            /** Format: int64 */
+            max_output_tokens?: number;
+            model: string;
+            price?: components["schemas"]["Price"] | null;
+            /** Format: int64 */
+            priority: number;
+            provider: string;
+            resource?: string;
+            stream: boolean;
+            structured_profile?: string;
+            tools: boolean;
+            upstream: string;
+            /** Format: int64 */
+            weight: number;
+        };
         Document: {
             agent: components["schemas"]["AgentSettings"];
             models: components["schemas"]["Model"][];
@@ -4284,6 +4095,11 @@ export interface components {
             revision_id: number;
             /** Format: int64 */
             version: number;
+        };
+        PriceView: {
+            deployment_id: string;
+            model: string;
+            price: components["schemas"]["Price"] | null;
         };
         ProjectView: {
             id: string;

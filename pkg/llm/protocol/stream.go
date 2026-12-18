@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"sort"
@@ -103,6 +104,7 @@ func openAIStream(reader io.Reader, sink llm.Sink) (llm.Response, error) {
 				Index int `json:"index"`
 				Delta struct {
 					Content   *string         `json:"content"`
+					Refusal   *string         `json:"refusal"`
 					Reasoning json.RawMessage `json:"reasoning_content"`
 					ToolCalls []struct {
 						Index    int    `json:"index"`
@@ -120,7 +122,7 @@ func openAIStream(reader io.Reader, sink llm.Sink) (llm.Response, error) {
 				Output int64 `json:"completion_tokens"`
 			} `json:"usage"`
 		}
-		if json.Unmarshal(data, &v) != nil || len(v.Error) > 0 || len(v.Choices) > 1 {
+		if json.Unmarshal(data, &v) != nil || hasJSONValue(v.Error, false) || len(v.Choices) > 1 {
 			return false, llm.ProtocolError("malformed stream chunk")
 		}
 		if v.ID != "" {
@@ -136,8 +138,11 @@ func openAIStream(reader io.Reader, sink llm.Sink) (llm.Response, error) {
 			}
 		}
 		for _, choice := range v.Choices {
-			if choice.Index != 0 || len(choice.Delta.Reasoning) > 0 {
+			if choice.Index != 0 || hasJSONValue(choice.Delta.Reasoning, true) {
 				return false, llm.ProtocolError("unsupported stream choice")
+			}
+			if choice.Delta.Refusal != nil && *choice.Delta.Refusal != "" {
+				return false, llm.Failure("model_refusal", "model refused to produce the requested output", 502)
 			}
 			if out.FinishReason != "" && (choice.Delta.Content != nil || len(choice.Delta.ToolCalls) > 0) {
 				return false, llm.ProtocolError("content after finish")
@@ -366,7 +371,9 @@ func anthropicStream(reader io.Reader, sink llm.Sink) (llm.Response, error) {
 				return false, e
 			}
 		case "message_delta":
-			out.FinishReason = StopFromAnthropic(v.Delta.Stop)
+			if v.Delta.Stop != "" {
+				out.FinishReason = StopFromAnthropic(v.Delta.Stop)
+			}
 			if v.Usage != nil {
 				if v.Usage.Input != nil {
 					out.Usage.InputTokens = *v.Usage.Input
@@ -409,4 +416,15 @@ func anthropicStream(reader io.Reader, sink llm.Sink) (llm.Response, error) {
 		return out, e
 	}
 	return out, nil
+}
+
+func hasJSONValue(raw json.RawMessage, ignoreEmptyString bool) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if ignoreEmptyString && bytes.Equal(trimmed, []byte(`""`)) {
+		return false
+	}
+	return true
 }

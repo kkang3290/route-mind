@@ -1,3 +1,6 @@
+{{- if and .Values.ingress.enabled (eq (len .Values.trustedProxyCIDRs) 0) }}
+{{- fail "trustedProxyCIDRs must be configured when ingress.enabled is true so admin rate limits do not collapse onto Ingress pod IPs" }}
+{{- end }}
 {{- range $role,$limits := .Values.roles }}
 {{- $name := printf "%s-%s" $.Release.Name $role }}
 {{- $config := deepCopy $.Values.config }}
@@ -29,6 +32,10 @@ spec:
         checksum/config: {{ toJson $config | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+{{ toYaml . | indent 8 }}
+      {{- end }}
       terminationGracePeriodSeconds: {{ add $config.server.request_seconds 30 }}
       topologySpreadConstraints:
         - maxSkew: 1
@@ -39,6 +46,7 @@ spec:
       containers:
         - name: {{ $role }}
           image: {{ $.Values.image | quote }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
           args: ["serve","-conf","/config/config.yaml"]
           securityContext:
             runAsNonRoot: true
@@ -54,23 +62,41 @@ spec:
           env:
             - {name: APP_ENV, value: production}
             - {name: METRICS_ADDRESS, value: "0.0.0.0:9090"}
+            {{- if $.Values.otelEndpoint }}
             - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ $.Values.otelEndpoint | quote }}}
             - {name: OTEL_TRACES_SAMPLER, value: parentbased_traceidratio}
             - {name: OTEL_TRACES_SAMPLER_ARG, value: "0.05"}
+            {{- end }}
+            {{- if $.Values.caConfigMap }}
+            - {name: SSL_CERT_FILE, value: /etc/ssl/certs/route-mind-ca/ca.crt}
+            - {name: PGSSLROOTCERT, value: /etc/ssl/certs/route-mind-ca/ca.crt}
+            {{- end }}
           ports:
             - {name: http, containerPort: 8000}
             - {name: metrics, containerPort: 9090}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 12
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             timeoutSeconds: 3
             periodSeconds: 5
           livenessProbe:
             httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
           volumeMounts:
             - {name: config, mountPath: /config, readOnly: true}
+            {{- if $.Values.caConfigMap }}
+            - {name: ca-bundle, mountPath: /etc/ssl/certs/route-mind-ca, readOnly: true}
+            {{- end }}
       volumes:
         - name: config
           configMap: {name: {{ $name }}}
+        {{- if $.Values.caConfigMap }}
+        - name: ca-bundle
+          configMap: {name: {{ $.Values.caConfigMap }}}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -118,7 +144,9 @@ metadata:
   name: {{ .Release.Name }}
   annotations:
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "240"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: {{ add .Values.config.server.request_seconds 60 | quote }}
+    nginx.ingress.kubernetes.io/proxy-send-timeout: {{ add .Values.config.server.request_seconds 60 | quote }}
+    nginx.ingress.kubernetes.io/proxy-body-size: "2m"
     nginx.ingress.kubernetes.io/proxy-next-upstream: "off"
 spec:
   ingressClassName: {{ .Values.ingress.className }}

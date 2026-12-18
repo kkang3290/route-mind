@@ -34,8 +34,11 @@ def main():
     invocation = uuid.uuid4().hex
     env = {**os.environ, "DATABASE_URL": dsn, "GATEWAY_API_KEY": key,
            "MOCK_API_KEY": "local-mock-only", "APP_ENV": "development"}
-    # The runtime must not receive DDL credentials.
-    env.pop("MIGRATION_DATABASE_URL", None)
+    # The runtime must not receive DDL, monitoring, or real provider credentials from the host shell.
+    for var in ("MIGRATION_DATABASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ROUTE_MIND_ADMIN_KEY",
+                "METRICS_ADDRESS", "METRICS_TOKEN", "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "CLICKHOUSE_URL", "CLICKHOUSE_PASSWORD"):
+        env.pop(var, None)
     processes = []
     with tempfile.TemporaryDirectory(prefix="route-mind-owned-smoke-") as tmp:
         # Dedicated bulk-verification admission settings, not production defaults.

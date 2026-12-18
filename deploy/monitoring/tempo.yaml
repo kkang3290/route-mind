@@ -11,3 +11,6 @@ storage:
     backend: local
     wal: {path: /tmp/tempo/wal}
     local: {path: /tmp/tempo/blocks}
+compactor:
+  compaction:
+    block_retention: 48h

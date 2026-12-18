@@ -21,8 +21,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.gateway_exports,
   public.gateway_outbox,
   public.gateway_minute_accounts, public.gateway_outbox_quarantine,
-  public.gateway_run_slots TO route_mind_app;
+  public.gateway_run_slots, public.gateway_deployment_bindings TO route_mind_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO route_mind_app;
 GRANT SELECT ON TABLE public.schema_migrations TO route_mind_app;
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.schema_migrations FROM route_mind_app;
-GRANT SELECT ON public.gateway_facts, public.gateway_delivery_facts TO route_mind_app;
+GRANT SELECT ON public.gateway_facts, public.gateway_delivery_facts, public.gateway_report_facts TO route_mind_app;
+GRANT EXECUTE ON FUNCTION public.gateway_credit(text,text,timestamptz,smallint,bigint,bigint) TO route_mind_app;

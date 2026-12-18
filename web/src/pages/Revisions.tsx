@@ -23,7 +23,7 @@ export function Revisions() {
   </PageHeader>
   <div className="notice"><strong>已保存 ≠ 已发布 ≠ 所有实例已应用</strong><p>新请求读取权威发布指针并固定版本。实例无法加载当前版本时拒绝新请求；旧的在途请求仍可完成。权限撤销与预算调整不等待此发布。</p></div>
   <ErrorNotice error={state.error ?? revisions.error ?? action.error}/>
-  {state.data && <Panel title="发布指针" aside={<Status value={state.data.draining?'running':'published'}/>}><div className="panel-body">期望配置 #{state.data.desired_revision} · 状态 CAS v{state.data.revision} · {state.data.draining?'已停止新准入':'允许新准入'}<div className="form-actions"><ConfirmButton label={state.data.draining?'恢复准入':'排空准入'} title="变更准入状态" detail="排空会拒绝新的推理请求，但不会停止已授权的在途调用。底层资源升级仍需操作员验证旧实例已全部停止。" onConfirm={async()=>{await api.data('state/drain',{method:'PUT',body:{expected_revision:state.data!.revision,draining:!state.data!.draining}})}}/></div></div></Panel>}
+  {state.data && <Panel title="发布指针" aside={<Status value={state.data.draining?'draining':'active'}/>}><div className="panel-body">期望配置 #{state.data.desired_revision} · 状态 CAS v{state.data.revision} · {state.data.draining?'已停止新准入':'允许新准入'}<div className="form-actions"><ConfirmButton label={state.data.draining?'恢复准入':'排空准入'} title="变更准入状态" detail="排空会拒绝新的推理请求，但不会停止已授权的在途调用。底层资源升级仍需操作员验证旧实例已全部停止。" onConfirm={async()=>{await api.data('state/drain',{method:'PUT',body:{expected_revision:state.data!.revision,draining:!state.data!.draining}})}}/></div></div></Panel>}
   <Panel title="配置修订">{revisions.isPending?<Loading/>:<DataTable rows={revisions.data?.data??[]} rowKey={r=>r.id} columns={[
    {label:'版本',cell:r=><code>#{r.id} / CAS v{r.version}</code>},
    {label:'状态',cell:r=><Status value={r.state}/>},

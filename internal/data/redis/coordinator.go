@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -412,20 +413,33 @@ func NewSharded(ctx context.Context, raw string, s reliability.Settings, p Polic
 }
 
 var loginScript = goredis.NewScript(`local n=tonumber(redis.call('GET',KEYS[1]) or '0')
-if n>=tonumber(ARGV[1]) then return 0 end
+if n>=tonumber(ARGV[1]) then
+ if redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],900) end
+ return 0
+end
 if ARGV[2]=='1' then
- if redis.call('INCR',KEYS[1])==1 then redis.call('EXPIRE',KEYS[1],900) end
+ local next=redis.call('INCR',KEYS[1])
+ if next==1 or redis.call('TTL',KEYS[1])<0 then redis.call('EXPIRE',KEYS[1],900) end
 end
 return 1`)
 
 func (c *Coordinator) LoginFailures(ctx context.Context, key string, limit int, record bool) error {
+	if c.ctx.Err() != nil {
+		return unavailable()
+	}
 	node := c
 	h := sha256.Sum256([]byte(key))
 	if len(c.shards) > 0 {
-		node = c.shards[int(h[0])%len(c.shards)]
+		node = c.shards[binary.BigEndian.Uint32(h[:4])%uint32(len(c.shards))]
 	}
-	allowed, err := loginScript.Run(ctx, node.client, []string{node.prefix + "login:" + hex.EncodeToString(h[:])}, limit, record).Int()
+	opCtx, cancel := context.WithTimeout(ctx, time.Duration(node.settings.OperationTimeoutMS)*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	node.Metrics.Operations.Add(1)
+	allowed, err := loginScript.Run(opCtx, node.client, []string{node.prefix + "login:" + hex.EncodeToString(h[:])}, limit, record).Int()
+	node.Metrics.Nanoseconds.Add(time.Since(start).Nanoseconds())
 	if err != nil {
+		node.Metrics.Errors.Add(1)
 		return unavailable()
 	}
 	if allowed == 0 {

@@ -24,6 +24,6 @@ func (c *Coordinator) WriteMetrics(w io.Writer) {
 		add(&shard.Metrics)
 	}
 	m := &sum
-	_, _ = fmt.Fprintf(w, "route_mind_coordination_operations_total %d\nroute_mind_coordination_errors_total %d\nroute_mind_coordination_duration_seconds_sum %g\nroute_mind_coordination_lease_lost_total %d\nroute_mind_coordination_half_open_probes_total %d\n", m.Operations.Load(), m.Errors.Load(), float64(m.Nanoseconds.Load())/1e9, m.LeaseLost.Load(), m.Probes.Load())
-	_, _ = fmt.Fprintf(w, "route_mind_coordination_rejections_total{reason=\"principal\"} %d\nroute_mind_coordination_rejections_total{reason=\"capacity\"} %d\nroute_mind_coordination_rejections_total{reason=\"circuit\"} %d\n", m.RateDenied.Load(), m.CapacityDenied.Load(), m.CircuitDenied.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE route_mind_coordination_operations_total counter\nroute_mind_coordination_operations_total %d\n# TYPE route_mind_coordination_errors_total counter\nroute_mind_coordination_errors_total %d\n# TYPE route_mind_coordination_duration_seconds_sum counter\nroute_mind_coordination_duration_seconds_sum %g\n# TYPE route_mind_coordination_lease_lost_total counter\nroute_mind_coordination_lease_lost_total %d\n# TYPE route_mind_coordination_half_open_probes_total counter\nroute_mind_coordination_half_open_probes_total %d\n", m.Operations.Load(), m.Errors.Load(), float64(m.Nanoseconds.Load())/1e9, m.LeaseLost.Load(), m.Probes.Load())
+	_, _ = fmt.Fprintf(w, "# TYPE route_mind_coordination_rejections_total counter\nroute_mind_coordination_rejections_total{reason=\"principal\"} %d\nroute_mind_coordination_rejections_total{reason=\"capacity\"} %d\nroute_mind_coordination_rejections_total{reason=\"circuit\"} %d\n", m.RateDenied.Load(), m.CapacityDenied.Load(), m.CircuitDenied.Load())
 }

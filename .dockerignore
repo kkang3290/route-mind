@@ -16,3 +16,5 @@ web/test-results
 web/playwright-report
 web/*.tsbuildinfo
 internal/webui/dist
+var
+*.jsonl

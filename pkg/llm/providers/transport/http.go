@@ -63,7 +63,12 @@ func New(format string, o Options) (*Client, error) {
 	if o.HTTPClient != nil {
 		client = *o.HTTPClient
 	} else {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
 		tr.DialContext = (&net.Dialer{Timeout: o.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
 		tr.TLSHandshakeTimeout = o.ConnectTimeout
 		tr.ResponseHeaderTimeout = o.HeaderTimeout
@@ -115,8 +120,8 @@ func (c *Client) Stream(ctx context.Context, r llm.Request, sink llm.Sink) (llm.
 	if e == nil {
 		e = llm.ValidateResponse(r, out)
 	}
-	if ctx.Err() != nil {
-		return out, ctx.Err()
+	if e := llm.ContextError(ctx); e != nil {
+		return out, e
 	}
 	return out, e
 }
@@ -166,8 +171,8 @@ func (c *Client) postJSON(parent context.Context, path string, data []byte, stre
 	response, e := c.http.Do(req)
 	if e != nil {
 		cancel()
-		if parent.Err() != nil {
-			return upstreamResponse{}, parent.Err()
+		if ce := llm.ContextError(parent); ce != nil {
+			return upstreamResponse{}, ce
 		}
 		var op *net.OpError
 		retry := errors.As(e, &op) && op.Op == "dial"
@@ -188,18 +193,21 @@ func (c *Client) postJSON(parent context.Context, path string, data []byte, stre
 		case 400, 422:
 			status = 400
 			code = "invalid_request"
+		case 404, 413:
+			status = response.StatusCode
+			code = "invalid_request"
 		case 429:
 			status = 429
 			code = "rate_limited"
 			retry = true
-		case 502, 503, 504:
+		case 502, 503, 504, 529:
 			retry = true
 		case 401, 403:
 			code = "upstream_authentication_error"
 		}
 		return result, &llm.Error{Code: code, Message: "upstream request failed", Status: status, Retryable: retry, RetryAfter: response.Header.Get("Retry-After")}
 	}
-	if stream && !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+	if stream && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Type"))), "text/event-stream") {
 		response.Body.Close()
 		cancel()
 		return result, llm.ProtocolError("upstream did not return SSE")
@@ -210,8 +218,8 @@ func (c *Client) postJSON(parent context.Context, path string, data []byte, stre
 	return result, nil
 }
 func (c *Client) readError(ctx context.Context, e error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if ce := llm.ContextError(ctx); ce != nil {
+		return ce
 	}
 	return &llm.Error{Code: "upstream_read_error", Message: "upstream response read failed", Status: 502, Cause: e}
 }

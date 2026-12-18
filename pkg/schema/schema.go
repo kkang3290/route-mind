@@ -38,8 +38,8 @@ func parse(data []byte, isSchema bool) (any, error) {
 	if e != nil {
 		return nil, errors.New("invalid JSON")
 	}
-	nodes := 0
-	if !bounded(v, 0, &nodes, isSchema) {
+	nodes, refs := 0, 0
+	if !bounded(v, 0, &nodes, &refs, isSchema) {
 		return nil, errors.New("JSON references or complexity are not permitted")
 	}
 	return v, nil
@@ -54,7 +54,7 @@ func Validate(s *jsonschema.Schema, data []byte) error {
 	}
 	return nil
 }
-func bounded(v any, depth int, nodes *int, isSchema bool) bool {
+func bounded(v any, depth int, nodes, refs *int, isSchema bool) bool {
 	*nodes++
 	if depth > 32 || *nodes > 2048 {
 		return false
@@ -63,18 +63,22 @@ func bounded(v any, depth int, nodes *int, isSchema bool) bool {
 	case map[string]any:
 		for k, y := range x {
 			if isSchema && (k == "$ref" || k == "$dynamicRef" || k == "$recursiveRef") {
+				*refs++
+				if *refs > 16 {
+					return false
+				}
 				s, ok := y.(string)
 				if !ok || !strings.HasPrefix(s, "#") {
 					return false
 				}
 			}
-			if !bounded(y, depth+1, nodes, isSchema) {
+			if !bounded(y, depth+1, nodes, refs, isSchema) {
 				return false
 			}
 		}
 	case []any:
 		for _, y := range x {
-			if !bounded(y, depth+1, nodes, isSchema) {
+			if !bounded(y, depth+1, nodes, refs, isSchema) {
 				return false
 			}
 		}

@@ -309,6 +309,9 @@ func (m *Managed) RotateKey(parent context.Context, id string, revision int64, r
 	e := m.tx(parent, func(ctx context.Context, tx pgx.Tx) error {
 		old, e := scanKey(tx.QueryRow(ctx, "SELECT "+keyColumns+" FROM "+m.table("gateway_keys")+" WHERE id=$1 FOR UPDATE", id))
 		if e != nil {
+			if errors.Is(e, pgx.ErrNoRows) {
+				return llm.Failure("not_found", "key not found", 404)
+			}
 			return e
 		}
 		if old.Revision != revision || !old.Enabled {

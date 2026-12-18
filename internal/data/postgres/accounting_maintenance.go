@@ -44,7 +44,7 @@ func (m *Managed) ReapAccounting(parent context.Context, limit int) error {
 				return e
 			}
 			var eligible bool
-			if e = tx.QueryRow(c, "SELECT (a.deadline_at<clock_timestamp() OR (a.state='prepared' AND r.status<>'running')) FROM "+m.table("gateway_attempts")+" a JOIN "+m.table("gateway_requests")+" r ON r.id=a.request_id WHERE a.id=$1", id).Scan(&eligible); e != nil {
+			if e = tx.QueryRow(c, "SELECT (a.deadline_at<clock_timestamp() OR (a.state='prepared' AND r.status<>'running')) FROM "+m.table("gateway_attempts")+" a JOIN "+m.table("gateway_requests")+" r ON r.id=a.request_id AND r.started_at=(SELECT started_at FROM "+m.table("gateway_request_ids")+" WHERE id=a.request_id) WHERE a.id=$1 AND a.started_at=$2", id, a.StartedAt).Scan(&eligible); e != nil {
 				return e
 			}
 			if !eligible {
@@ -55,7 +55,7 @@ func (m *Managed) ReapAccounting(parent context.Context, limit int) error {
 				if e = m.settle(c, tx, a, llm.Usage{Known: true}, nil, true); e != nil {
 					return e
 				}
-				if _, e = tx.Exec(c, "UPDATE "+m.table("gateway_attempts")+" SET state='aborted',version=version+1,error_code='expired_before_dispatch',updated_at=now() WHERE id=$1 AND version=$2 AND state='prepared'", id, a.Version); e != nil {
+				if _, e = tx.Exec(c, "UPDATE "+m.table("gateway_attempts")+" SET state='aborted',version=version+1,error_code='expired_before_dispatch',updated_at=now() WHERE id=$1 AND started_at=$2 AND version=$3 AND state='prepared'", id, a.StartedAt, a.Version); e != nil {
 					return e
 				}
 				return m.ledger(c, tx, id, "aborted", map[string]string{"error_code": "expired_before_dispatch"})
@@ -69,6 +69,6 @@ func (m *Managed) ReapAccounting(parent context.Context, limit int) error {
 			return e
 		}
 	}
-	_, e = m.db.Exec(ctx, "UPDATE "+m.table("gateway_requests")+" SET fact_revision=fact_revision+1,status='unknown',delivery='unknown',error_code='request_expired',ended_at=now() WHERE status='running' AND id IN (SELECT id FROM "+m.table("gateway_requests")+" WHERE status='running' AND deadline_at<clock_timestamp() ORDER BY deadline_at LIMIT $1)", limit)
+	_, e = m.db.Exec(ctx, "WITH expired AS (SELECT id, started_at FROM "+m.table("gateway_requests")+" WHERE status='running' AND deadline_at<clock_timestamp() ORDER BY deadline_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE "+m.table("gateway_requests")+" r SET fact_revision=r.fact_revision+1,status='unknown',delivery='unknown',error_code='request_expired',ended_at=now() FROM expired e WHERE r.id=e.id AND r.started_at=e.started_at AND r.status='running'", limit)
 	return managedErr(e)
 }

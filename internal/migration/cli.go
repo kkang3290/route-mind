@@ -14,13 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kkang3290/route-mind/migrations"
 )
 
 func CLI(ctx context.Context, args []string, out io.Writer, env func(string) string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("command required: new, checksum, verify, status, up, down, force")
+		return fmt.Errorf("command required: new, checksum, verify, status, up, down, force, extend-partitions")
 	}
 	command := args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -29,6 +30,7 @@ func CLI(ctx context.Context, args []string, out io.Writer, env func(string) str
 	name := flags.String("name", "", "new migration name")
 	base := flags.String("base-ref", "", "immutable history comparison commit")
 	steps := flags.Int("steps", 0, "explicit down steps")
+	months := flags.Int("months", 3, "future monthly partitions to pre-create (1-12)")
 	version := flags.Int("version", -1, "manually verified version")
 	ack := flags.Bool("ack-schema-verified", false, "operator inspected actual schema")
 	ackLoss := flags.Bool("ack-data-loss", false, "acknowledge development data loss")
@@ -76,14 +78,14 @@ func CLI(ctx context.Context, args []string, out io.Writer, env func(string) str
 		_, e = fmt.Fprintf(out, "verified %d immutable SQL files\n", len(files))
 		return e
 	case "down":
-		if env("APP_ENV") == "production" || env("ALLOW_DESTRUCTIVE_MIGRATIONS") != "1" || !*ackLoss || *steps <= 0 {
+		if strings.EqualFold(strings.TrimSpace(env("APP_ENV")), "production") || env("ALLOW_DESTRUCTIVE_MIGRATIONS") != "1" || !*ackLoss || *steps <= 0 {
 			return fmt.Errorf("down is development/test only and requires positive steps, ALLOW_DESTRUCTIVE_MIGRATIONS=1 and --ack-data-loss")
 		}
 	case "force":
 		if *version < 0 || !*ack || strings.TrimSpace(*reason) == "" || len(*reason) > 512 || strings.ContainsAny(*reason, "\r\n") {
 			return fmt.Errorf("force requires --version, --ack-schema-verified and a single-line --reason; it does not repair SQL")
 		}
-	case "up", "status":
+	case "up", "status", "extend-partitions":
 	default:
 		return fmt.Errorf("unsupported migration command")
 	}
@@ -128,16 +130,36 @@ func CLI(ctx context.Context, args []string, out io.Writer, env func(string) str
 			}
 		}
 		compatible := CheckSchema(ctx, pool, schema) == nil
+		managedCompatible := CheckManagedSchema(ctx, pool, schema) == nil
 		return json.NewEncoder(out).Encode(struct {
 			State
-			Pending    []uint `json:"pending_versions"`
-			Compatible bool   `json:"compatible"`
-		}{state, pending, compatible})
+			Pending           []uint `json:"pending_versions"`
+			Compatible        bool   `json:"compatible"`
+			ManagedCompatible bool   `json:"managed_compatible"`
+		}{state, pending, compatible, managedCompatible})
+	}
+	if command == "extend-partitions" {
+		if *months < 1 || *months > 12 {
+			return fmt.Errorf("months must be between 1 and 12")
+		}
+		if !schemaName.MatchString(schema) {
+			return fmt.Errorf("invalid database schema name")
+		}
+		pool, e := pgxpool.New(ctx, dsn)
+		if e != nil {
+			return fmt.Errorf("invalid migration database configuration")
+		}
+		defer pool.Close()
+		if _, e := pool.Exec(ctx, "SELECT "+pgx.Identifier{schema, "gateway_extend_partitions"}.Sanitize()+"($1)", *months); e != nil {
+			return fmt.Errorf("extend partitions failed: %w", e)
+		}
+		_, e = fmt.Fprintf(out, "extended partitions for %d months in schema %s\n", *months, schema)
+		return e
 	}
 	if _, e := Verify(migrations.Files); e != nil {
 		return e
 	}
-	var timeout time.Duration
+	var timeout, lockTimeout time.Duration
 	if value := env("MIGRATION_STATEMENT_TIMEOUT"); value != "" {
 		d, err := time.ParseDuration(value)
 		if err != nil || d < time.Second || d > 24*time.Hour {
@@ -145,7 +167,14 @@ func CLI(ctx context.Context, args []string, out io.Writer, env func(string) str
 		}
 		timeout = d
 	}
-	runner, e := Open(ctx, dsn, Options{Schema: schema, StatementTimeout: timeout})
+	if value := env("MIGRATION_LOCK_TIMEOUT"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil || d < 100*time.Millisecond || d > 10*time.Minute {
+			return fmt.Errorf("MIGRATION_LOCK_TIMEOUT must be between 100ms and 10m")
+		}
+		lockTimeout = d
+	}
+	runner, e := Open(ctx, dsn, Options{Schema: schema, StatementTimeout: timeout, LockTimeout: lockTimeout})
 	if e != nil {
 		return e
 	}

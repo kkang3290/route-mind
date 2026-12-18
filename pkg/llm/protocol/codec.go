@@ -218,7 +218,7 @@ func DecodeRequest(format string, data []byte) (llm.Request, Options, error) {
 					allResults = false
 				}
 			}
-			if allResults {
+			if m.Role == "user" && allResults {
 				role = "tool"
 			}
 			r.Messages = append(r.Messages, llm.Message{Role: role, Content: blocks})
@@ -226,7 +226,7 @@ func DecodeRequest(format string, data []byte) (llm.Request, Options, error) {
 		for _, t := range v.Tools {
 			r.Tools = append(r.Tools, llm.Tool{Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
 		}
-		if len(v.ToolChoice) > 0 {
+		if trimmed := bytes.TrimSpace(v.ToolChoice); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			var c struct {
 				Type string `json:"type"`
 				Name string `json:"name,omitempty"`
@@ -329,12 +329,13 @@ func EncodeRequest(format string, r llm.Request, stream bool) ([]byte, error) {
 	if r.TopP != nil {
 		m["top_p"] = r.TopP
 	}
-	var messages []any
+	messages := []any{}
 	switch format {
 	case "openai":
 		for _, msg := range r.Messages {
 			var text string
 			var calls []oaCall
+			hasToolResult := false
 			for _, b := range msg.Content {
 				switch b.Type {
 				case "text":
@@ -342,6 +343,7 @@ func EncodeRequest(format string, r llm.Request, stream bool) ([]byte, error) {
 				case "tool_call":
 					calls = append(calls, oaCall{ID: b.ID, Type: "function", Function: function{Name: b.Name, Arguments: string(b.Arguments)}})
 				case "tool_result":
+					hasToolResult = true
 					result := b.Text
 					if b.IsError {
 						result = "Tool error: " + result
@@ -349,7 +351,7 @@ func EncodeRequest(format string, r llm.Request, stream bool) ([]byte, error) {
 					messages = append(messages, map[string]any{"role": "tool", "tool_call_id": b.CallID, "content": result})
 				}
 			}
-			if msg.Role != "tool" {
+			if msg.Role != "tool" && (!hasToolResult || text != "" || len(calls) > 0) {
 				item := map[string]any{"role": msg.Role, "content": text}
 				if len(calls) > 0 {
 					item["tool_calls"] = calls
@@ -487,9 +489,6 @@ func DecodeResponse(format string, data []byte) (llm.Response, error) {
 				return out, llm.ProtocolError("unsupported tool type")
 			}
 			out.Content = append(out.Content, llm.Block{Type: "tool_call", ID: c.ID, Name: c.Function.Name, Arguments: json.RawMessage(c.Function.Arguments)})
-		}
-		if v.Usage != nil {
-			out.Usage = llm.Usage{InputTokens: v.Usage.Input, OutputTokens: v.Usage.Output, Known: true}
 		}
 	case "anthropic":
 		var v struct {

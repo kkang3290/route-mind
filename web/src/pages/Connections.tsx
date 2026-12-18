@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { dateTime, type DTO } from '../api/client'
 import { DataTable, ErrorNotice, Loading, PageHeader, Panel } from '../components'
 import { useResource } from '../hooks'
@@ -7,5 +8,8 @@ export function Connections(){
 }
 export function Instances({desired}:{desired?:number}){
  const instances=useResource<DTO<'Instance'>[]>('instances',5000)
- return <Panel title="实例应用状态" aside={<span className="muted">期望版本 #{desired??'—'}</span>}><ErrorNotice error={instances.error}/>{instances.isPending?<Loading/>:<DataTable rows={instances.data??[]} rowKey={r=>r.id} columns={[{label:'实例启动 ID',cell:r=><code>{r.id}</code>},{label:'已应用 / 期望',cell:r=><>{r.applied_revision??'—'} / {desired??'—'}<span className="sub">{r.applied_revision===desired&&!r.error_code?'版本一致':'尚未确认应用当前版本'}</span></>},{label:'资源 Epoch',cell:r=><code>{r.resource_epoch.slice(0,16)}…</code>},{label:'最后心跳',cell:r=><>{dateTime(r.heartbeat_at)}{Date.now()-new Date(r.heartbeat_at).getTime()>30000&&<span className="sub">⚠ 心跳已过期，不能视为在线</span>}</>},{label:'加载错误',cell:r=><code>{r.error_code||'—'}</code>}]}/>}</Panel>
+ const [now,setNow]=useState(()=>Date.now())
+ useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),5000);return ()=>clearInterval(timer)},[])
+ const referenceNow=Math.max(now,instances.dataUpdatedAt)
+ return <Panel title="实例应用状态" aside={<span className="muted">期望版本 #{desired??'—'}</span>}><ErrorNotice error={instances.error}/>{instances.isPending?<Loading/>:<DataTable rows={instances.data??[]} rowKey={r=>r.id} columns={[{label:'实例启动 ID',cell:r=><code>{r.id}</code>},{label:'已应用 / 期望',cell:r=><>{r.applied_revision??'—'} / {desired??'—'}<span className="sub">{r.applied_revision===desired&&!r.error_code?'版本一致':'尚未确认应用当前版本'}</span></>},{label:'资源 Epoch',cell:r=><code>{r.resource_epoch.slice(0,16)}…</code>},{label:'最后心跳',cell:r=><>{dateTime(r.heartbeat_at)}{referenceNow-new Date(r.heartbeat_at).getTime()>30000&&<span className="sub">⚠ 心跳已过期，不能视为在线</span>}</>},{label:'加载错误',cell:r=><code>{r.error_code||'—'}</code>}]}/>}</Panel>
 }

@@ -88,7 +88,7 @@ func AdminContract() map[string]any {
 			return map[string]any{}
 		}
 	}
-	for _, v := range []any{Analysis{}, Export{}, Report{}, Invitation{}, InviteResult{}, Role{}, Group{}, ProjectView{}, WorkspaceAction{}, Member{}, LoginInput{}, PersonalKey{}, Entity{}, EntityInput{}, KeyInfo{}, KeyInput{}, KeyCreated{}, Document{}, Revision{}, State{}, UsageReport{}, RequestRecord{}, AttemptRecord{}, Session{}, PolicyRecord{}, ModelDraftInput{}, DeploymentDraftInput{}, PriceDraftInput{}, Policy{}, Instance{}, AuditEvent{}, Connection{}, QuotaResource{}, LedgerEvent{}} {
+	for _, v := range []any{Analysis{}, Export{}, Report{}, Invitation{}, InviteResult{}, Role{}, Group{}, ProjectView{}, WorkspaceAction{}, Member{}, LoginInput{}, PersonalKey{}, Entity{}, EntityInput{}, KeyInfo{}, KeyInput{}, KeyCreated{}, Document{}, Revision{}, State{}, UsageReport{}, RequestRecord{}, AttemptRecord{}, Session{}, PolicyRecord{}, ModelDraftInput{}, DeploymentDraftInput{}, PriceDraftInput{}, DeploymentView{}, PriceView{}, Policy{}, Instance{}, AuditEvent{}, Connection{}, QuotaResource{}, LedgerEvent{}} {
 		shape(reflect.TypeOf(v))
 	}
 	ref := func(name string) map[string]any { return map[string]any{"$ref": "#/components/schemas/" + name} }
@@ -112,19 +112,44 @@ func AdminContract() map[string]any {
 			parameters = append(parameters, map[string]any{"name": key[1], "in": "path", "required": true, "schema": map[string]any{"type": "string"}})
 		}
 		if method == "get" {
-			keys := []string{"cursor", "limit", "project_id", "model", "state", "request_id", "from", "to"}
+			type qparam struct {
+				name     string
+				required bool
+			}
+			var qparams []qparam
 			switch path {
 			case "/analytics", "/me/usage":
-				keys = []string{"project_id", "group_id", "user_id", "model", "provider", "deployment", "days", "dimension"}
+				qparams = []qparam{
+					{"project_id", true}, {"group_id", false}, {"user_id", false}, {"model", false},
+					{"provider", false}, {"deployment", false}, {"days", true}, {"dimension", true},
+				}
 			case "/reports":
-				keys = []string{"id"}
+				qparams = []qparam{{"id", true}}
 			case "/me/quota":
-				keys = []string{"group_id"}
+				qparams = []qparam{{"group_id", true}}
 			case "/users":
-				keys = []string{"project_id", "group_id", "cursor", "search"}
+				qparams = []qparam{{"project_id", false}, {"group_id", false}, {"cursor", false}, {"search", false}}
+			case "/me/projects":
+				qparams = []qparam{{"cursor", false}}
+			case "/groups", "/roles", "/me/keys", "/me/audit":
+				qparams = []qparam{{"project_id", true}, {"cursor", false}}
+			case "/tenants", "/projects", "/principals", "/keys", "/config-revisions":
+				qparams = []qparam{{"cursor", false}, {"limit", false}, {"project_id", false}}
+			case "/requests", "/attempts", "/requests/{id}/attempts":
+				qparams = []qparam{{"cursor", false}, {"limit", false}, {"project_id", false}, {"model", false}, {"state", false}, {"request_id", false}, {"from", false}, {"to", false}}
+			case "/attempts/{id}/events":
+				qparams = []qparam{{"cursor", false}, {"limit", false}}
+			case "/audit-events":
+				qparams = []qparam{{"cursor", false}, {"limit", false}, {"project_id", false}, {"from", false}, {"to", false}}
+			case "/usage":
+				qparams = []qparam{{"project_id", false}, {"model", false}, {"from", false}, {"to", false}}
 			}
-			for _, key := range keys {
-				parameters = append(parameters, map[string]any{"name": key, "in": "query", "schema": map[string]any{"type": "string"}})
+			for _, qp := range qparams {
+				p := map[string]any{"name": qp.name, "in": "query", "schema": map[string]any{"type": "string"}}
+				if qp.required {
+					p["required"] = true
+				}
+				parameters = append(parameters, p)
 			}
 		} else if path != "/auth/login" && path != "/auth/activate" {
 			parameters = append(parameters, map[string]any{"name": "X-CSRF-Token", "in": "header", "required": true, "schema": map[string]any{"type": "string"}})
@@ -198,8 +223,8 @@ func AdminContract() map[string]any {
 	for path, name := range map[string]string{"provider-connections": "Connection", "quota-resources": "QuotaResource", "models": "Model", "instances": "Instance"} {
 		add("/"+path, "get", "200", envelope(map[string]any{"type": "array", "items": ref(name)}), nil)
 	}
-	for _, path := range []string{"deployments", "prices"} {
-		add("/"+path, "get", "200", envelope(map[string]any{"type": "array", "items": map[string]any{"type": "object"}}), nil)
+	for path, name := range map[string]string{"deployments": "DeploymentView", "prices": "PriceView"} {
+		add("/"+path, "get", "200", envelope(map[string]any{"type": "array", "items": ref(name)}), nil)
 	}
 	for path, input := range map[string]string{"models": "ModelDraftInput", "deployments": "DeploymentDraftInput", "prices": "PriceDraftInput"} {
 		add("/"+path+"/{id}", "put", "200", envelope(ref("Revision")), ref(input))

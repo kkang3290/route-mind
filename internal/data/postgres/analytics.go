@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,13 +29,14 @@ type Warehouse struct {
 func NewWarehouse() (*Warehouse, error) {
 	raw := os.Getenv("CLICKHOUSE_URL")
 	u, e := url.Parse(raw)
-	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback() && os.Getenv("APP_ENV") != "production") {
+	isProd := strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production")
+	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback() && !isProd) {
 		return nil, errors.New("invalid CLICKHOUSE_URL: require HTTPS or local test loopback")
 	}
 	if os.Getenv("CLICKHOUSE_PASSWORD") == "" {
 		return nil, errors.New("missing CLICKHOUSE_PASSWORD")
 	}
-	return &Warehouse{raw, os.Getenv("CLICKHOUSE_USER"), os.Getenv("CLICKHOUSE_PASSWORD"), &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Warehouse{raw, os.Getenv("CLICKHOUSE_USER"), os.Getenv("CLICKHOUSE_PASSWORD"), &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (h *Warehouse) execute(ctx context.Context, query string, body []byte, params url.Values) ([]byte, error) {
 	if params == nil {
@@ -63,24 +65,31 @@ func (h *Warehouse) execute(ctx context.Context, query string, body []byte, para
 	return data, e
 }
 
-// Deliver only whitelisted metadata. A failed commit after ClickHouse accepts a
-// block results in replay. The query side resolves versions before aggregation.
+// Deliver claims outbox rows with a short lease in one committed statement,
+// performs ClickHouse HTTP I/O outside any PostgreSQL transaction, and then
+// deletes delivered rows (or releases the lease with backoff on error).
 func (m *Managed) Deliver(ctx context.Context) (int, error) {
 	ctx, span := otel.Tracer("route-mind").Start(ctx, "analytics.deliver")
 	defer span.End()
 	if m.Analytics == nil {
 		return 0, nil
 	}
-	n := 0
+	lease := cp.NewID("outbox")
+	outbox := m.table("gateway_outbox")
+	var ids, missing []int64
+	var block bytes.Buffer
 	e := m.tx(ctx, func(c context.Context, tx pgx.Tx) error {
-		rows, e := tx.Query(c, `WITH pending AS MATERIALIZED (SELECT id,entity,entity_id FROM `+m.table("gateway_outbox")+` ORDER BY id LIMIT 4096 FOR UPDATE SKIP LOCKED)
- SELECT o.id,CASE WHEN f.entity_id IS NOT NULL THEN row_to_json(f) END FROM pending o LEFT JOIN LATERAL
- (SELECT * FROM `+m.table("gateway_delivery_facts")+` v WHERE v.entity=o.entity AND v.entity_id=o.entity_id LIMIT 1) f ON true`)
+		rows, e := tx.Query(c, `WITH claimed AS (
+ SELECT id FROM `+outbox+` WHERE available_at<=now() ORDER BY available_at,id LIMIT 4096 FOR UPDATE SKIP LOCKED
+), leased AS (
+ UPDATE `+outbox+` o SET lease_id=$1,available_at=now()+interval '15 seconds'
+ FROM claimed c WHERE o.id=c.id RETURNING o.id,o.entity,o.entity_id
+)
+SELECT o.id,CASE WHEN f.entity_id IS NOT NULL THEN row_to_json(f) END FROM leased o LEFT JOIN LATERAL
+ (SELECT * FROM `+m.table("gateway_delivery_facts")+` v WHERE v.entity=o.entity AND v.entity_id=o.entity_id LIMIT 1) f ON true`, lease)
 		if e != nil {
 			return e
 		}
-		var ids, missing []int64
-		var block bytes.Buffer
 		for rows.Next() {
 			var id int64
 			var b []byte
@@ -100,24 +109,33 @@ func (m *Managed) Deliver(ctx context.Context) (int, error) {
 			return e
 		}
 		if len(missing) > 0 {
-			_, e = tx.Exec(c, `WITH lost AS (DELETE FROM `+m.table("gateway_outbox")+` WHERE id=ANY($1)
+			_, e = tx.Exec(c, `WITH lost AS (DELETE FROM `+outbox+` WHERE id=ANY($1) AND lease_id=$2
  RETURNING id,entity,entity_id,revision,created_at)
- INSERT INTO `+m.table("gateway_outbox_quarantine")+`(id,entity,entity_id,revision,created_at) SELECT * FROM lost`, missing)
+ INSERT INTO `+m.table("gateway_outbox_quarantine")+`(id,entity,entity_id,revision,created_at) SELECT * FROM lost`, missing, lease)
 			if e != nil {
 				return e
 			}
 		}
-		if len(ids) == 0 {
-			return nil
-		}
-		if _, e = m.Analytics.execute(c, "INSERT INTO route_mind_facts FORMAT JSONEachRow", block.Bytes(), nil); e != nil {
-			return e
-		}
-		_, e = tx.Exec(c, "DELETE FROM "+m.table("gateway_outbox")+" WHERE id=ANY($1)", ids)
-		n = len(ids)
-		return e
+		return nil
 	})
-	return n, e
+	if e != nil || len(ids) == 0 {
+		return 0, e
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, pushErr := m.Analytics.execute(pushCtx, "INSERT INTO route_mind_facts FORMAT JSONEachRow", block.Bytes(), nil)
+	cancel()
+	if pushErr != nil {
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		_, _ = m.db.Exec(relCtx, "UPDATE "+outbox+" SET lease_id=NULL,available_at=now()+interval '2 seconds' WHERE id=ANY($1) AND lease_id=$2", ids, lease)
+		relCancel()
+		return 0, pushErr
+	}
+	delCtx, delCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer delCancel()
+	if _, e = m.db.Exec(delCtx, "DELETE FROM "+outbox+" WHERE id=ANY($1) AND lease_id=$2", ids, lease); e != nil {
+		return 0, e
+	}
+	return len(ids), nil
 }
 func (m *Managed) Quarantined(ctx context.Context) (int64, error) {
 	var n int64
@@ -211,9 +229,15 @@ func (m *Managed) report(ctx context.Context, q cp.Analysis) (cp.Report, error) 
 	// closed allowlist above enter query text.
 	fields := []string{"project_id", "group_id", "user_id", "model", "provider", "deployment"}
 	values := []string{q.ProjectID, q.GroupID, q.UserID, q.Model, q.Provider, q.Deployment}
-	where := "ts >= " + strconv.FormatInt(from, 10) + " AND ts < " + strconv.FormatInt(now.Unix()+1, 10)
+	var where string
 	var args []any
 	params := url.Values{}
+	if ch {
+		where = "ts >= " + strconv.FormatInt(from, 10) + " AND ts < " + strconv.FormatInt(now.Unix()+1, 10)
+	} else {
+		args = append(args, time.Unix(from, 0).UTC(), now.Add(time.Second))
+		where = "started_at >= $1 AND started_at < $2"
+	}
 	for i, val := range values {
 		if val == "" {
 			continue
@@ -257,13 +281,26 @@ func (m *Managed) report(ctx context.Context, q cp.Analysis) (cp.Report, error) 
 		}
 		return out, nil
 	}
-	query := "SELECT " + label + ` AS label,sum(requests),sum(successes),sum(attempts),sum(tokens),sum(cost)::text cost_micros,sum(unknowns),sum(unpriced),count(distinct user_id) FILTER(WHERE user_id<>'' AND requests>0),coalesce(avg(ttft) FILTER (WHERE ttft>0),0)::double precision FROM ` + m.table("gateway_facts") + " WHERE " + where + " GROUP BY label ORDER BY " + order + " LIMIT 1500"
-	rows, e := m.db.Query(ctx, query, args...)
+	query := "SELECT " + label + ` AS label,sum(requests),sum(successes),sum(attempts),sum(tokens),sum(cost)::text cost_micros,sum(unknowns),sum(unpriced),count(distinct user_id) FILTER(WHERE user_id<>'' AND requests>0),coalesce(avg(ttft) FILTER (WHERE ttft>0),0)::double precision FROM ` + m.table("gateway_report_facts") + " WHERE " + where + " GROUP BY label ORDER BY " + order + " LIMIT 1500"
+	tx, e := m.db.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if e != nil {
+		return out, managedErr(e)
+	}
+	defer tx.Rollback(ctx)
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 5*time.Second {
+		if _, e = tx.Exec(ctx, "SET LOCAL statement_timeout = '8000'"); e != nil {
+			return out, managedErr(e)
+		}
+	}
+	rows, e := tx.Query(ctx, query, args...)
 	if e != nil {
 		return out, managedErr(e)
 	}
 	out.Rows, e = pgx.CollectRows(rows, pgx.RowToStructByPos[cp.Statistics])
-	return out, managedErr(e)
+	if e != nil {
+		return out, managedErr(e)
+	}
+	return out, managedErr(tx.Commit(ctx))
 }
 
 func (m *Managed) Export(ctx context.Context, s cp.Session, q cp.Analysis, id string) (cp.Export, error) {
@@ -285,6 +322,13 @@ func (m *Managed) Export(ctx context.Context, s cp.Session, q cp.Analysis, id st
 		return cp.Export{}, e
 	}
 	if id == "" {
+		var active int
+		if e := m.db.QueryRow(ctx, "SELECT count(*) FROM "+m.table("gateway_exports")+" WHERE owner_id=$1 AND status IN ('pending','running') AND created_at>now()-interval '1 day'", owner).Scan(&active); e != nil {
+			return cp.Export{}, managedErr(e)
+		}
+		if active >= 5 {
+			return cp.Export{}, &llm.Error{Control: true, Code: "rate_limited", Message: "同时进行中的报表导出任务已达上限，请稍后再试", Status: 429, RetryAfter: "10"}
+		}
 		id = cp.NewID("report")
 		if _, e := m.db.Exec(ctx, "INSERT INTO "+m.table("gateway_exports")+"(id,owner_id,filters) VALUES($1,$2,$3)", id, owner, q); e != nil {
 			return cp.Export{}, managedErr(e)

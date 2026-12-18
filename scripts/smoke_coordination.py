@@ -308,7 +308,9 @@ def main():
                 proxy_user = parsed.netloc.rsplit("@", 1)[0] + "@" if "@" in parsed.netloc else ""
                 proxy_url = urlunparse(("redis", proxy_user + "127.0.0.1:" + str(proxy_port), parsed.path, "", "", ""))
                 env = {**os.environ, "DATABASE_URL": dsn, "REDIS_URL": proxy_url, "GATEWAY_API_KEY": key, "MOCK_API_KEY": "local-mock-only", "APP_ENV": "development"}
-                for secret in ("MIGRATION_DATABASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+                for secret in ("MIGRATION_DATABASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ROUTE_MIND_ADMIN_KEY",
+                               "METRICS_ADDRESS", "METRICS_TOKEN", "OTEL_EXPORTER_OTLP_ENDPOINT",
+                               "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "CLICKHOUSE_URL", "CLICKHOUSE_PASSWORD"):
                     env.pop(secret, None)
                 owned = OwnedProcesses(directory, env)
                 a_base, b_base, mock_base = ["http://127.0.0.1:" + str(p) for p in (a_port, b_port, mock_port)]

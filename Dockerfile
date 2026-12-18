@@ -9,7 +9,10 @@ FROM golang:1.26.12-alpine AS go-base
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
-COPY . .
+COPY cmd ./cmd
+COPY internal ./internal
+COPY pkg ./pkg
+COPY migrations ./migrations
 
 # The migration target does not depend on Node or generated console assets.
 FROM go-base AS migration-build

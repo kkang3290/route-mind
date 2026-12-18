@@ -106,6 +106,9 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 		if e != nil {
 			return runtime, e
 		}
+		if rev.State != "published" {
+			return runtime, llm.Failure("not_ready", "published revision unavailable", 503)
+		}
 		if e = managed.ValidateDocument(rev.Document); e != nil {
 			return runtime, e
 		}
@@ -115,23 +118,29 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 		}
 		a := rev.Document.Agent
 		appliedRevision = rev.ID
-		policy = config.Agent{DecisionModel: a.DecisionModel, Models: a.Models, Providers: a.Providers, Limits: a.Limits}
+		policy = config.Agent{DecisionModel: a.DecisionModel, Models: a.Models, Providers: a.Providers, Limits: agent.NormalizeLimits(a.Limits)}
 	}
 	clients := map[string]llm.Provider{}
-	for _, p := range cfg.Providers {
-		opts := transport.Options{BaseURL: p.BaseURL, APIKey: r.ProviderKeys[p.ID], AllowHTTP: p.AllowHTTP}
-		var client *transport.Client
-		var e error
-		if p.Format == "openai" {
-			client, e = openai.New(opts)
-		} else {
-			client, e = anthropic.New(opts)
+	if cfg.App.Role == "admin" || cfg.App.Role == "worker" {
+		for _, p := range cfg.Providers {
+			clients[p.ID] = disabledProvider{}
 		}
-		if e != nil {
-			return runtime, e
+	} else {
+		for _, p := range cfg.Providers {
+			opts := transport.Options{BaseURL: p.BaseURL, APIKey: r.ProviderKeys[p.ID], AllowHTTP: p.AllowHTTP}
+			var client *transport.Client
+			var e error
+			if p.Format == "openai" {
+				client, e = openai.New(opts)
+			} else {
+				client, e = anthropic.New(opts)
+			}
+			if e != nil {
+				return runtime, e
+			}
+			clients[p.ID] = client
+			runtime.providers = append(runtime.providers, client)
 		}
-		clients[p.ID] = client
-		runtime.providers = append(runtime.providers, client)
 	}
 	options := llm.GatewayOptions{MaxConcurrent: cfg.Gateway.MaxConcurrent, ProviderConcurrent: cfg.Gateway.ProviderConcurrent, Retries: cfg.Gateway.Retries, CircuitFailures: cfg.Gateway.CircuitFailures, CircuitCooldown: time.Duration(cfg.Gateway.CircuitCooldownSeconds) * time.Second}
 	if logger != nil {
@@ -237,21 +246,24 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 			httpOptions.Console = webui.Handler()
 		}
 		var mu sync.RWMutex
+		var buildMu sync.Mutex
 		cachedRevision := appliedRevision
-		cached := dependencies
+		cache := map[int64]server.Dependencies{appliedRevision: dependencies}
 		resolve = func(c context.Context, state cp.State) (server.Dependencies, error) {
 			mu.RLock()
-			if state.DesiredRevision == cachedRevision {
-				v := cached
+			if v, ok := cache[state.DesiredRevision]; ok {
 				mu.RUnlock()
 				return v, nil
 			}
 			mu.RUnlock()
-			mu.Lock()
-			defer mu.Unlock()
-			if state.DesiredRevision == cachedRevision {
-				return cached, nil
+			buildMu.Lock()
+			defer buildMu.Unlock()
+			mu.RLock()
+			if v, ok := cache[state.DesiredRevision]; ok {
+				mu.RUnlock()
+				return v, nil
 			}
+			mu.RUnlock()
 			rev, err := managed.Revision(c, state.DesiredRevision)
 			if err != nil {
 				return server.Dependencies{}, err
@@ -280,9 +292,24 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 			if err != nil {
 				return server.Dependencies{}, err
 			}
-			cached = server.Dependencies{Catalog: cat, Gateway: view, Engine: en, Tools: registry, Store: store, Policy: p, Ready: dependencies.Ready}
-			cachedRevision = rev.ID
-			return cached, nil
+			built := server.Dependencies{Catalog: cat, Gateway: view, Engine: en, Tools: registry, Store: store, Policy: p, Ready: dependencies.Ready}
+			mu.Lock()
+			if len(cache) >= 4 {
+				for k := range cache {
+					if k != cachedRevision && k != rev.ID {
+						delete(cache, k)
+						if len(cache) < 4 {
+							break
+						}
+					}
+				}
+			}
+			cache[rev.ID] = built
+			if rev.ID > cachedRevision || state.Revision > 0 {
+				cachedRevision = rev.ID
+			}
+			mu.Unlock()
+			return built, nil
 		}
 		httpOptions.Resolve = resolve
 		instanceID := "instance_" + llm.NewAttemptID()
@@ -291,9 +318,9 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 			if err == nil {
 				_, err = resolve(c, state)
 			}
-			mu.Lock()
+			mu.RLock()
 			revision := cachedRevision
-			mu.Unlock()
+			mu.RUnlock()
 			instance := cp.Instance{ID: instanceID, ResourceEpoch: resourceEpoch, AppliedRevision: &revision}
 			if err != nil {
 				instance.ErrorCode = llm.AsError(err).Code
@@ -311,19 +338,43 @@ func Open(parent context.Context, r *config.Runtime, logger *slog.Logger) (runti
 	var metricsHandler http.Handler
 	httpOptions.ExposeMetrics = func(h http.Handler) { metricsHandler = h }
 	httpOptions.PrivateMetrics = os.Getenv("METRICS_ADDRESS") != ""
+	var metricsCacheMu sync.Mutex
+	var metricsCachedAt time.Time
+	var cachedLag, cachedQuarantined int64
+	var cachedPGOK bool
+	var cachedHasQuarantined bool
 	httpOptions.RuntimeMetrics = func(w io.Writer) {
 		if runtime.pool != nil {
 			stats := runtime.pool.Stat()
-			fmt.Fprintf(w, "route_mind_pg_connections %d\nroute_mind_pg_acquired %d\nroute_mind_pg_max %d\nroute_mind_pg_wait_total %d\nroute_mind_pg_acquire_seconds_total %g\n", stats.TotalConns(), stats.AcquiredConns(), stats.MaxConns(), stats.EmptyAcquireCount(), stats.AcquireDuration().Seconds())
-			c, stop := context.WithTimeout(ctx, 300*time.Millisecond)
-			defer stop()
-			if n, err := managed.Lag(c); err == nil {
-				if n, err := managed.Quarantined(c); err == nil {
-					fmt.Fprintf(w, "route_mind_outbox_quarantined %d\n", n)
+			fmt.Fprintf(w, "# TYPE route_mind_pg_connections gauge\nroute_mind_pg_connections %d\n# TYPE route_mind_pg_acquired gauge\nroute_mind_pg_acquired %d\n# TYPE route_mind_pg_max gauge\nroute_mind_pg_max %d\n# TYPE route_mind_pg_wait_total counter\nroute_mind_pg_wait_total %d\n# TYPE route_mind_pg_acquire_seconds_total counter\nroute_mind_pg_acquire_seconds_total %g\n", stats.TotalConns(), stats.AcquiredConns(), stats.MaxConns(), stats.EmptyAcquireCount(), stats.AcquireDuration().Seconds())
+			metricsCacheMu.Lock()
+			if managed != nil && (metricsCachedAt.IsZero() || time.Since(metricsCachedAt) >= 5*time.Second) {
+				c, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+				lag, err := managed.Lag(c)
+				if err == nil {
+					cachedLag = lag
+					cachedPGOK = true
+					if q, qErr := managed.Quarantined(c); qErr == nil {
+						cachedQuarantined = q
+						cachedHasQuarantined = true
+					}
+				} else {
+					cachedPGOK = false
 				}
-				fmt.Fprintf(w, "route_mind_outbox_lag_seconds %d\nroute_mind_pg_available 1\n", n)
-			} else {
-				fmt.Fprintln(w, "route_mind_pg_available 0")
+				stop()
+				metricsCachedAt = time.Now()
+			}
+			pgOK, lag, hasQ, q := cachedPGOK, cachedLag, cachedHasQuarantined, cachedQuarantined
+			metricsCacheMu.Unlock()
+			if managed != nil {
+				if pgOK {
+					if hasQ {
+						fmt.Fprintf(w, "# TYPE route_mind_outbox_quarantined gauge\nroute_mind_outbox_quarantined %d\n", q)
+					}
+					fmt.Fprintf(w, "# TYPE route_mind_outbox_lag_seconds gauge\nroute_mind_outbox_lag_seconds %d\n# TYPE route_mind_pg_available gauge\nroute_mind_pg_available 1\n", lag)
+				} else {
+					fmt.Fprintln(w, "# TYPE route_mind_pg_available gauge\nroute_mind_pg_available 0")
+				}
 			}
 		}
 	}
@@ -385,7 +436,9 @@ func (r *Runtime) Close() {
 	r.once.Do(func() {
 		r.cancel()
 		if r.metrics != nil {
-			_ = r.metrics.Close()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = r.metrics.Shutdown(shutdownCtx)
+			cancel()
 		}
 		<-r.done
 		if r.coordination != nil {
@@ -398,4 +451,13 @@ func (r *Runtime) Close() {
 			r.pool.Close()
 		}
 	})
+}
+
+type disabledProvider struct{}
+
+func (disabledProvider) Generate(context.Context, llm.Request) (llm.Response, error) {
+	return llm.Response{}, llm.Failure("not_enabled", "inference is disabled on this role", 404)
+}
+func (disabledProvider) Stream(context.Context, llm.Request, llm.Sink) (llm.Response, error) {
+	return llm.Response{}, llm.Failure("not_enabled", "inference is disabled on this role", 404)
 }

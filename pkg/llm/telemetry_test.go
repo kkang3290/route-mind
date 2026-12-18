@@ -88,12 +88,14 @@ func TestAttemptTelemetryHasBoundedLabelsHistogramsAndNoContent(t *testing.T) {
 		t.Fatal(e)
 	}
 	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{RequestID: "0123456789abcdef0123456789abcdef"})
-	if _, e = g.Generate(ctx, request()); e != nil {
+	req := request()
+	req.Messages[0].Content[0].Text = "secret-prompt-content"
+	if _, e = g.Generate(ctx, req); e != nil {
 		t.Fatal(e)
 	}
 	var out bytes.Buffer
 	g.WritePrometheus(&out)
-	for _, name := range []string{"route_mind_attempt_duration_seconds_bucket", "route_mind_attempt_duration_seconds_count", "phase=\"direct\"", "error=\"none\""} {
+	for _, name := range []string{"# TYPE route_mind_attempt_duration_seconds histogram", "route_mind_attempt_duration_seconds_bucket", "route_mind_attempt_duration_seconds_count", "phase=\"direct\"", "error=\"none\""} {
 		if !strings.Contains(out.String(), name) {
 			t.Fatalf("missing %s in %s", name, out.String())
 		}
@@ -101,7 +103,7 @@ func TestAttemptTelemetryHasBoundedLabelsHistogramsAndNoContent(t *testing.T) {
 	if len(spans) != 1 || spans[0].TraceID != "0123456789abcdef0123456789abcdef" || len(spans[0].SpanID) != 16 || spans[0].UpstreamRequestID != "req-native" {
 		t.Fatalf("uncorrelated span: %+v", spans)
 	}
-	if strings.Contains(out.String(), "0123456789abcdef") || strings.Contains(out.String(), request().Messages[0].Content[0].Text) {
+	if strings.Contains(out.String(), "0123456789abcdef") || strings.Contains(out.String(), "secret-prompt-content") {
 		t.Fatal("content or request identity leaked into metric labels")
 	}
 }

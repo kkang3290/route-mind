@@ -3,7 +3,6 @@ package llm
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"math"
 	"slices"
 	"sort"
@@ -150,20 +149,37 @@ func (c *Catalog) fallbackModels(id string) []Model {
 	visit(id)
 	return out
 }
+func writeHashField(h interface{ Write([]byte) (int, error) }, s string) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(s))
+}
 func rankDeployments(md CallMetadata, ordinal uint64, alias string, deployments []Deployment) []Deployment {
 	if md.RequestID == "" {
 		md.RequestID = NewAttemptID()
 	}
-	seed, _ := json.Marshal([]any{"weighted-rendezvous-v1", md.RequestID, md.OperationID, md.Revision, ordinal, alias})
+	base := sha256.New()
+	writeHashField(base, "weighted-rendezvous-v1")
+	writeHashField(base, md.RequestID)
+	writeHashField(base, md.OperationID)
+	var numBuf [16]byte
+	binary.BigEndian.PutUint64(numBuf[:8], uint64(md.Revision))
+	binary.BigEndian.PutUint64(numBuf[8:], ordinal)
+	_, _ = base.Write(numBuf[:])
+	writeHashField(base, alias)
+	seed := base.Sum(nil)
 	type ranked struct {
 		d     Deployment
 		score float64
 	}
 	values := make([]ranked, 0, len(deployments))
 	for _, d := range deployments {
-		encoded, _ := json.Marshal([]any{string(seed), d.ID})
-		h := sha256.Sum256(encoded)
-		u := (float64(binary.BigEndian.Uint64(h[:8])>>11) + 1) / 9007199254740994
+		h := sha256.New()
+		_, _ = h.Write(seed)
+		writeHashField(h, d.ID)
+		sum := h.Sum(nil)
+		u := (float64(binary.BigEndian.Uint64(sum[:8])>>11) + 1) / 9007199254740994
 		values = append(values, ranked{d, -math.Log(u) / float64(d.Weight)})
 	}
 	sort.Slice(values, func(i, j int) bool {

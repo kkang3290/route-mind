@@ -65,28 +65,19 @@ func (h *adminHandler) configurationResource(w http.ResponseWriter, r *http.Requ
 			return true
 		}
 		if kind == "deployments" {
-			type row struct {
-				Model string `json:"model"`
-				llm.Deployment
-			}
-			out := []row{}
+			out := []cp.DeploymentView{}
 			for _, model := range catalog.Models() {
 				for _, d := range model.Deployments {
-					out = append(out, row{model.ID, d})
+					out = append(out, cp.DeploymentView{Model: model.ID, Deployment: d})
 				}
 			}
 			adminData(w, 200, out)
 			return true
 		}
-		type row struct {
-			Model        string     `json:"model"`
-			DeploymentID string     `json:"deployment_id"`
-			Price        *llm.Price `json:"price"`
-		}
-		out := []row{}
+		out := []cp.PriceView{}
 		for _, model := range catalog.Models() {
 			for _, d := range model.Deployments {
-				out = append(out, row{model.ID, d.ID, d.Price})
+				out = append(out, cp.PriceView{Model: model.ID, DeploymentID: d.ID, Price: d.Price})
 			}
 		}
 		adminData(w, 200, out)

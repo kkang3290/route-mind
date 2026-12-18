@@ -3,11 +3,14 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"math/big"
 	"reflect"
 	"strconv"
 	"strings"
 )
+
+type canonicalRat string
 
 // PostgreSQL JSONB changes object ordering and numeric spelling. Compare schema
 // meaning, not its serialized bytes; retain exact numbers (never float64).
@@ -16,8 +19,13 @@ func sameJSON(a, b []byte) bool {
 		d := json.NewDecoder(bytes.NewReader(data))
 		d.UseNumber()
 		var v any
-		e := d.Decode(&v)
-		return normalizeNumbers(v), e
+		if e := d.Decode(&v); e != nil {
+			return nil, e
+		}
+		if d.Decode(new(any)) != io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return normalizeNumbers(v), nil
 	}
 	x, ex := decode(a)
 	y, ey := decode(b)
@@ -34,7 +42,7 @@ func normalizeNumbers(v any) any {
 		}
 		r, ok := new(big.Rat).SetString(string(x))
 		if ok {
-			return r
+			return canonicalRat(r.RatString())
 		}
 		return x
 	case map[string]any:

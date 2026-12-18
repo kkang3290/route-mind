@@ -50,12 +50,18 @@ local function release()
   redis.call('ZREM', KEYS[2], id); redis.call('ZREM', KEYS[3], id)
   tombstone(); touch(KEYS[2]); touch(KEYS[3])
 end
+local function touch_circuit()
+  local circuit_ttl = math.max(60000, math.max(cooldown, retry, ttl) * 4)
+  redis.call('PEXPIRE', KEYS[4], circuit_ttl)
+end
 local function clean_circuit()
   -- Never discard unhealthy history or reset epochs underneath active calls.
   if redis.call('ZCARD', KEYS[3]) == 0 and
      redis.call('HGET', KEYS[4], 'state') == 'closed' and
      tonumber(redis.call('HGET', KEYS[4], 'failures') or '0') == 0 then
     redis.call('DEL', KEYS[4])
+  elseif redis.call('EXISTS', KEYS[4]) == 1 then
+    touch_circuit()
   end
 end
 
@@ -106,6 +112,7 @@ if action == 'acquire' then
     if probe then circuit = 'half_open'; epoch = new_epoch end
     redis.call('HSET', KEYS[4], 'state', circuit, 'epoch', epoch, 'failures', failures)
     if probe then redis.call('HSET', KEYS[4], 'probe', id) end
+    touch_circuit()
   end
   redis.call('HSET', KEYS[5], 'state', 'active', 'expires', expires, 'scope', KEYS[3], 'epoch', epoch)
   redis.call('PEXPIRE', KEYS[5], ttl * 2)
@@ -115,7 +122,10 @@ end
 
 if action == 'renew' then
   if not active() then return {'lost', 0} end
-  if kind == 'upstream' and threshold > 0 and redis.call('EXISTS', KEYS[4]) == 0 then return {'lost', 0} end
+  if kind == 'upstream' and threshold > 0 then
+    if redis.call('EXISTS', KEYS[4]) == 0 then return {'lost', 0} end
+    touch_circuit()
+  end
   redis.call('ZADD', KEYS[2], expires, id); redis.call('ZADD', KEYS[3], expires, id)
   touch(KEYS[2]); touch(KEYS[3])
   redis.call('HSET', KEYS[5], 'expires', expires)
@@ -143,7 +153,7 @@ if action == 'complete' then
         local failures = tonumber(redis.call('HGET', KEYS[4], 'failures') or '0') + 1
         redis.call('HSET', KEYS[4], 'failures', failures)
         if circuit == 'half_open' or failures >= threshold then
-          redis.call('HSET', KEYS[4], 'state', 'open', 'until', now + cooldown, 'epoch', new_epoch)
+          redis.call('HSET', KEYS[4], 'state', 'open', 'until', now + math.max(cooldown, retry), 'epoch', new_epoch)
           redis.call('HDEL', KEYS[4], 'probe')
         end
       elseif circuit == 'half_open' then

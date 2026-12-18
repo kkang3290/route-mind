@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kkang3290/route-mind/internal/config"
 	cp "github.com/kkang3290/route-mind/internal/controlplane"
@@ -63,9 +64,9 @@ func bootstrapManifest(r *config.Runtime) (cp.Registry, cp.BootstrapSpec) {
 	spec := cp.BootstrapSpec{Document: cp.Document{Models: r.Config.Models, Agent: cp.AgentSettings{DecisionModel: r.Config.Agent.DecisionModel, Models: r.Config.Agent.Models, Providers: r.Config.Agent.Providers, Limits: r.Config.Agent.Limits}}, ResourceEpoch: cp.Digest(string(resource))}
 	for _, p := range r.Config.Principals {
 		key := r.Keys[p.ID]
-		prefix := key
-		if len(prefix) > 11 {
-			prefix = prefix[:11]
+		prefix := "bootstrap"
+		if len(key) >= 32 {
+			prefix = key[:11]
 		}
 		spec.Principals = append(spec.Principals, cp.BootstrapPrincipal{ID: p.ID, Models: p.Models, Providers: p.Providers, ServerTools: p.ServerTools, AllowAgent: p.AllowAgent, KeyDigest: cp.Digest(key), KeyPrefix: prefix})
 	}
@@ -95,8 +96,14 @@ func InstallResources(ctx context.Context, r *config.Runtime, expected int64, pr
 	}
 	// After all old processes have stopped, expiry recovery changes only durable
 	// states: it never replays calls or releases uncertain usage holds.
-	if e = m.ReapAccounting(ctx, 256); e != nil {
-		return cp.State{}, e
+	for range 64 {
+		if e = m.ReapAccounting(ctx, 256); e != nil {
+			return cp.State{}, e
+		}
+		var remaining int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+pgx.Identifier{r.Config.Database.Schema, "gateway_attempts"}.Sanitize()+" WHERE state IN ('prepared','dispatched') AND deadline_at<clock_timestamp()").Scan(&remaining); err != nil || remaining == 0 {
+			break
+		}
 	}
 	return m.InstallResourceEpoch(ctx, expected, previous, "operator-cli")
 }

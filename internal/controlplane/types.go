@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kkang3290/route-mind/pkg/agent"
 	"github.com/kkang3290/route-mind/pkg/llm"
@@ -188,8 +190,14 @@ type EntityInput struct {
 }
 
 func (v EntityInput) Validate() error {
-	if v.ID != "" && !ValidID(v.ID) || v.ParentID != "" && !ValidID(v.ParentID) || len(v.Name) == 0 || len(v.Name) > 200 {
+	trimmed := strings.TrimSpace(v.Name)
+	if v.ID != "" && !ValidID(v.ID) || v.ParentID != "" && !ValidID(v.ParentID) || len(trimmed) == 0 || len(v.Name) > 200 || !utf8.ValidString(v.Name) {
 		return llm.Invalid("a bounded name and valid identity are required")
+	}
+	for _, r := range v.Name {
+		if r < 0x20 || r == 0x7f {
+			return llm.Invalid("name must not contain control characters")
+		}
 	}
 	if len(v.Models) > 128 || len(v.Providers) > 128 || len(v.ServerTools) > 16 {
 		return llm.Invalid("permission list too large")
@@ -204,6 +212,15 @@ func (v EntityInput) Validate() error {
 	return v.Policy.Validate()
 }
 
+type DeploymentView struct {
+	Model string `json:"model"`
+	llm.Deployment
+}
+type PriceView struct {
+	Model        string     `json:"model"`
+	DeploymentID string     `json:"deployment_id"`
+	Price        *llm.Price `json:"price"`
+}
 type PolicyRecord struct {
 	Scope    string          `json:"scope"`
 	ID       string          `json:"id"`

@@ -75,6 +75,16 @@ func (m *Managed) applyDeltas(ctx context.Context, tx pgx.Tx, ds []delta, admit,
 		for _, d := range ds {
 			if d.metric == "cost" && d.limit > 0 {
 				batch.Queue("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", m.schema+":money:"+d.kind+":"+d.id)
+				batch.Queue("SELECT $1::timestamptz = date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'", d.window).QueryRow(func(row pgx.Row) error {
+					var same bool
+					if err := row.Scan(&same); err != nil {
+						return err
+					}
+					if !same {
+						return llm.Failure("conflict", "budget month rolled over; retry request", 409)
+					}
+					return nil
+				})
 			}
 		}
 	}
@@ -106,7 +116,7 @@ func (m *Managed) applyDeltas(ctx context.Context, tx pgx.Tx, ds []delta, admit,
  reserved=excluded.reserved+CASE WHEN a.window_start=excluded.window_start THEN a.reserved ELSE 0 END
  WHERE a.window_start<=excluded.window_start`, args...).Exec(func(tag pgconn.CommandTag) error {
 				if tag.RowsAffected() == 0 && d.limit > 0 {
-					return quotaExhausted()
+					return llm.Failure("conflict", "rate window rolled over; retry request", 409)
 				}
 				return nil
 			})
